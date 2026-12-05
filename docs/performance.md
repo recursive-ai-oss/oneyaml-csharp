@@ -1,6 +1,6 @@
 # Performance
 
-How oneyaml-csharp compares with the other .NET YAML libraries on speed and memory. Every task runs on the same inputs for every library, through the oneyaml benchmark kit, [oneyaml-kit](https://github.com/recursive-ai-oss/oneyaml-kit). The tables and charts below are generated from the kit's result file; none of the numbers is typed by hand.
+How oneyaml-csharp compares with the other .NET YAML libraries on speed and memory. Every task runs on the same inputs for every library, through the oneyaml benchmark suite, which is not published. The tables and charts below are generated from the suite's result file; none of the numbers is typed by hand.
 
 The figures are measured, not bounds: they hold for the workloads, versions and host named in the method line of each block. A run that is marked as not publishable is a smoke result; it shows the layout and the rough picture, and it is not a claim.
 
@@ -12,7 +12,7 @@ What is compared:
 
 Each generated table names the competitors of every task, and a cell without a number says why.
 
-The kit's [benchmark notes](https://github.com/recursive-ai-oss/oneyaml-kit/blob/main/docs/benchmarks.md#tasks) define each task and how it is timed. The kit also decides when a difference in time or memory is too small to call a win or a loss; the [verdict rules](https://github.com/recursive-ai-oss/oneyaml-kit/blob/main/docs/benchmarks.md#verdicts) say where those bands lie and how a verdict is reached.
+The suite defines each task and how it is timed. It also decides when a difference in time or memory is too small to call a win or a loss, with fixed bands for time and memory.
 
 ## Results at a glance
 
@@ -390,12 +390,12 @@ Method: **full run** of 2026-10-18T00:48:41Z. Kit 0.1.0 (revision 6cc83d12fbc6);
 
 ## Writing a document back
 
-The `unchanged emit` rows time `YamlDocument.ToUtf8Bytes()` on a document that was not edited, and each call returns a new array. Where another library writes a file back faster, its `unchanged emit` row in [Results](#results) is marked ▼ loss, and the verdict in [Results at a glance](#results-at-a-glance) counts it. Most of the time in those rows is the operating system supplying fresh memory pages for the new output array right after a garbage collection, and every library in the run pays that cost the same way (the kit's [.NET harness notes](https://github.com/recursive-ai-oss/oneyaml-kit/blob/main/bench/csharp/README.md#time-and-memory) describe it). That is what this run measured on this host, not a bound.
+The `unchanged emit` rows time `YamlDocument.ToUtf8Bytes()` on a document that was not edited, and each call returns a new array. Where another library writes a file back faster, its `unchanged emit` row in [Results](#results) is marked ▼ loss, and the verdict in [Results at a glance](#results-at-a-glance) counts it. Most of the time in those rows is the operating system supplying fresh memory pages for the new output array right after a garbage collection, and every library in the run pays that cost the same way (the suite's harness notes describe it). That is what this run measured on this host, not a bound.
 
 If you write large documents again and again, `WriteTo(IBufferWriter<byte>)` and `WriteTo(Stream)` write into a buffer you own and reuse, so they do not allocate a new output array on every call the way `ToUtf8Bytes()` does ([Input, output and lifetime](editing.md#input-output-and-lifetime)). The benchmarks do not measure those calls, so this page has no figure for them.
 
 ## Running the benchmarks yourself
 
-The published numbers come from the kit, which runs every library on the same workloads. To measure a checkout of this repository there, set `KIT_ONEYAML_CSHARP_SRC` to it and follow the kit's [benchmark notes](https://github.com/recursive-ai-oss/oneyaml-kit/blob/main/docs/benchmarks.md).
+The published numbers come from our benchmark suite, which runs every library on the same workloads. It is not published.
 
 This repository also has BenchmarkDotNet benchmarks in `bench/OneYaml.Benchmarks`, used while developing; their README says how to run them. Their results are not the published ones.

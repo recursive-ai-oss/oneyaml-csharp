@@ -68,33 +68,10 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    env:
-      # The kit commit the conformance tests run against. To move it, put the full SHA of a
-      # commit of recursive-ai-oss/oneyaml-kit here, run the tests, and fix what changed.
-      KIT_REF: c1647a46aa6d8f75fe734e61145095e95507a98e
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: recursive-ai-oss/oneyaml-kit
-          ref: ${{ env.KIT_REF }}
-          path: kit
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: '3.12'
-      - name: Point the tests at the kit
-        run: |
-          {
-            echo "ONEYAML_ARTIFACTS=$RUNNER_TEMP/artifacts"
-            echo "ONEYAML_KIT=$GITHUB_WORKSPACE/kit"
-            echo "ONEYAML_YTS_DIR=$GITHUB_WORKSPACE/kit/suites/yaml-test-suite/data-2022-01-17"
-            echo "ONEYAML_WORKLOADS=$RUNNER_TEMP/workloads"
-          } >> "$GITHUB_ENV"
-      - name: Prepare the benchmark workloads
-        # Writes the workloads the way the kit's own harnesses read them, edit scripts included.
-        # The kit's launcher imports a POSIX-only module, so the workload writer is called directly.
-        run: |
-          python -c "import sys; from pathlib import Path; sys.path.insert(0, 'kit/bench'); from oneyaml_bench import workloads; workloads.prepare(Path(sys.argv[1]), ('quick',))" "$ONEYAML_WORKLOADS"
+      - name: Artifacts directory
+        run: echo "ONEYAML_ARTIFACTS=$RUNNER_TEMP/artifacts" >> "$GITHUB_ENV"
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
         with:
           dotnet-version: |

@@ -123,7 +123,7 @@ for native AOT, use [generated metadata](docs/serializer.md#source-generation-an
 - **Other languages:**
   [oneyaml-go](https://github.com/recursive-ai-oss/oneyaml-go) and
   [oneyaml-rust](https://github.com/recursive-ai-oss/oneyaml-rust), all
-  measured by [oneyaml-kit](https://github.com/recursive-ai-oss/oneyaml-kit).
+  measured by our conformance and benchmark suites.
 
 ## Packages
 

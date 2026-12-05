@@ -43,7 +43,7 @@ The repository holds:
 | `bench/OneYaml.Benchmarks` | BenchmarkDotNet benchmarks; its README says how to run them |
 | `tools/` | the repository checks |
 
-The conformance tests read the shared case kit, [oneyaml-kit](https://github.com/recursive-ai-oss/oneyaml-kit). They are skipped unless `ONEYAML_KIT` names a checkout of it (and `ONEYAML_YTS_DIR` the yaml-test-suite data, which defaults to its place inside the kit). CI runs them against a pinned kit revision.
+The conformance tests read the case files of our conformance suite, which is not published. They are skipped (with a reason) unless `ONEYAML_KIT` names a directory holding them (and `ONEYAML_YTS_DIR` the yaml-test-suite data). The maintainers run them with the suite's data before each release.
 
 ## Checks
 
@@ -60,7 +60,7 @@ tools/gate
 - **One change.** Keep a pull request to one fix or one feature.
 - **A test that fails without it.** Behaviour that could plausibly break gets a test. Tests never assert on timing; a guard against slow behaviour asserts on deterministic work, such as allocated bytes, and speed is left to the benchmarks.
 - **Documentation.** Every public member has an XML doc comment; the build fails without one. A C# block in `README.md`, `docs/` or a package readme is a sample in `tests/*/DocSamples`: the line before the block names it, as in `<!-- sample: EditPointers -->`, and the block is the text of the `#region EditPointers` in a sample file. The tests fail if the two differ, and they run each sample and compare what it prints with the output in its comments. An `<example>` in the XML documentation must also be the text of a sample region. Edit the sample, then copy its text.
-- **No hand-typed numbers.** Benchmark and conformance figures in the documentation are generated, between `<!-- generated:... -->` and `<!-- end generated -->` markers. Do not edit inside them. They are written by the oneyaml-kit `bin/bench readme` command from a benchmark result and a conformance result for `oneyaml-csharp`, which fills the blocks in `README.md`, `docs/performance.md` and `docs/conformance.md` and the charts in `docs/img`: `bin/bench readme --results <results directory> --library oneyaml-csharp --readme README.md --docs docs --charts docs/img`. The tests check that the markers are present and paired, not what is between them.
+- **No hand-typed numbers.** Benchmark and conformance figures in the documentation are generated, between `<!-- generated:... -->` and `<!-- end generated -->` markers. Do not edit inside them. The maintainers write them from the benchmark and conformance results of our benchmark and conformance suites, which are not published; the blocks are in `README.md`, `docs/performance.md` and `docs/conformance.md`, and the charts in `docs/img`. The tests check that the markers are present and paired, not what is between them.
 - **A changelog line** under `[Unreleased]` in [CHANGELOG.md](CHANGELOG.md) for anything a user can see. Mark breaking changes.
 - **No new dependency** for the `OneYaml` package: it depends on the .NET libraries only, and a pull request that adds a package to it will be declined unless there is a strong reason.
 - **No `unsafe` code** in `src/`.
