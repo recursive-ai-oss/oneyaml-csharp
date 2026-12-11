@@ -49,7 +49,7 @@ slower shows as a slower bar):
   and writing back an unedited file, through reflection and generated
   metadata alike, and level or lower on memory throughout. Not on
   every file: writing back some unedited files was slower than
-  SharpYaml's syntax tree in our run, the generated-metadata column
+  SharpYaml's syntax tree, the generated-metadata column
   was slower on a few tiny files, and a few files are level
   ([every loss](docs/performance.md#results-at-a-glance)).
 
@@ -121,9 +121,10 @@ for native AOT, use [generated metadata](docs/serializer.md#source-generation-an
 - **Contributing and security:** [CONTRIBUTING.md](CONTRIBUTING.md),
   [SECURITY.md](SECURITY.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 - **Other languages:**
-  [oneyaml-go](https://github.com/recursive-ai-oss/oneyaml-go) and
-  [oneyaml-rust](https://github.com/recursive-ai-oss/oneyaml-rust), all
-  measured by our conformance and benchmark suites.
+  [oneyaml-go](https://github.com/recursive-ai-oss/oneyaml-go),
+  [oneyaml-rust](https://github.com/recursive-ai-oss/oneyaml-rust) and
+  [oneyaml-python](https://github.com/recursive-ai-oss/oneyaml-python), with
+  the same YAML 1.2 behavior.
 
 ## Packages
 
