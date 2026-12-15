@@ -1,5 +1,7 @@
 # oneyaml-csharp
 
+[Website](https://recursiveai.org/oneyaml/) · [Docs](https://recursiveai.org/oneyaml/csharp/docs/) · [Cookbook](https://recursiveai.org/oneyaml/csharp/cookbook/)
+
 **Lossless, comment-preserving editing and a System.Text.Json-style
 serializer for YAML 1.2, in one .NET package.** Both run on one parser,
 so a typed read and an edit never disagree about what a file means.
