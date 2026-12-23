@@ -1,29 +1,34 @@
 name: ci
 
-# Linux only. The checks that need the repository history (public text, commit messages, secret scan) and the tests on the current
-# runtimes run here; formatting and the unsafe-code check, Windows and macOS, the held-back build, packing and the NativeAOT smoke program run on self-hosted
-# test machines and report as commit statuses (`matrix/*`).
+# Lint, build and test on three desktop systems, the package checks and the NativeAOT smoke. The conformance cases are not
+# in this repository, so the tests that need them are skipped.
+
 on:
   push:
-    branches: [main, 'ci-check/**']
+    branches: [main, 'ci-check/**', 'release/**']
+    paths-ignore: ['**/README.md', 'docs/**']
   pull_request:
+    branches: [main, 'release/**']
+    paths-ignore: ['**/README.md', 'docs/**']
+  schedule:
+    - cron: '18 9 * * 3'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# On main every commit gets its own run: a release needs a finished run on exactly the tagged commit.
 concurrency:
-  # Each commit on main has a group of its own, so a newer push never cancels or replaces an earlier run there (a
-  # release needs a finished run on the tagged commit). Other refs share one group per ref and the newest run wins.
-  group: ci-${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.sha || '' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
-
-defaults:
-  run:
-    shell: bash
 
 env:
   DOTNET_CLI_TELEMETRY_OPTOUT: '1'
   DOTNET_NOLOGO: '1'
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   # The checks every public repository needs that read the repository history: text and secrets.
@@ -37,6 +42,20 @@ jobs:
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
         with:
           dotnet-version: 10.0.4xx
+      - name: Format
+        # The formatter loads projects in the Debug configuration and runs the source
+        # generator from its Debug output, so that output has to exist first.
+        run: |
+          dotnet restore OneYaml.slnx
+          dotnet build src/OneYaml.SourceGeneration/OneYaml.SourceGeneration.csproj -c Debug --no-restore
+          dotnet format OneYaml.slnx --verify-no-changes --no-restore
+      - name: No unsafe code in src
+        run: |
+          pat='\bunsafe\b|AllowUnsafeBlocks|System\.Runtime\.CompilerServices\.Unsafe\b|\bUnsafe\.|MemoryMarshal|\bfixed[[:space:]]*\('
+          if grep -rnE --include='*.cs' --include='*.csproj' --include='*.props' --include='*.targets' "$pat" src; then
+            echo "::error::unsafe code or Unsafe/MemoryMarshal found under src/"
+            exit 1
+          fi
       - name: Build the guard tool
         run: dotnet build tools/PublicBoundary/PublicBoundary.csproj -c Release
       - name: Pushed range
@@ -66,11 +85,21 @@ jobs:
         run: dotnet run --project tools/PublicBoundary -c Release --no-build -- secretscan --range "${{ steps.range.outputs.range }}"
 
   test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
     steps:
+      # Windows checks out with line-ending conversion on by default; the test data is byte exact.
+      - name: Keep line endings as committed
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Artifacts directory
+        shell: bash
         run: echo "ONEYAML_ARTIFACTS=$RUNNER_TEMP/artifacts" >> "$GITHUB_ENV"
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
         with:
@@ -84,4 +113,124 @@ jobs:
       - name: Build
         run: dotnet build OneYaml.slnx -c Release --no-restore
       - name: Test
+        shell: bash
         run: dotnet test --solution OneYaml.slnx -c Release --no-build --results-directory "$ONEYAML_ARTIFACTS/TestResults"
+      # These three classes measure time, memory and stack room: each runs ten times on its own.
+      - name: Repeat the budget, growth and stack tests
+        if: runner.os != 'Windows'
+        env:
+          FRAMEWORK: ${{ runner.os == 'macOS' && 'net8.0' || 'net10.0' }}
+        run: |
+          status=0
+          for run in 1 2 3 4 5 6 7 8 9 10; do
+            for class in TextBudgetTableTests TextGrowthTests StackHeadroomTests; do
+              echo "== $class, run $run of 10, $FRAMEWORK"
+              dotnet test --project tests/OneYaml.Tests -c Release -f "$FRAMEWORK" --no-build \
+                --results-directory "$ONEYAML_ARTIFACTS/Repeats/$class-$run" --filter-class "OneYaml.Tests.$class" || status=1
+            done
+          done
+          exit $status
+      - name: Tests with the held-back move checked
+        if: runner.os == 'Linux'
+        env:
+          ONEYAML_EXPECT_CHECK_HELD: '1'
+        run: dotnet test --project tests/OneYaml.Tests -c Release --no-restore -p:OneYamlCheckHeld=1 --results-directory "$ONEYAML_ARTIFACTS/TestResultsHeld" -- --filter-not-trait "Category=Slow"
+
+  # The net8.0 test builds on the .NET 9 runtime, from an installation that holds no other runtime.
+  net8-on-net9:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Keep build output out of the checkout
+        run: echo "ONEYAML_ARTIFACTS=$RUNNER_TEMP/artifacts" >> "$GITHUB_ENV"
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          dotnet-version: 10.0.4xx
+      - name: Install the .NET 9 runtime on its own
+        run: |
+          curl -fsSL https://dot.net/v1/dotnet-install.sh -o "$RUNNER_TEMP/dotnet-install.sh"
+          bash "$RUNNER_TEMP/dotnet-install.sh" --runtime dotnet --channel 9.0 --install-dir "$RUNNER_TEMP/runtime-9" --no-path
+      - name: Build
+        run: dotnet build OneYaml.slnx -c Release
+      - name: Test on .NET 9
+        env:
+          DOTNET_ROOT: ${{ runner.temp }}/runtime-9
+        run: |
+          "$DOTNET_ROOT/dotnet" --list-runtimes
+          status=0
+          for project in OneYaml.Tests OneYaml.Compat.Tests; do
+            cd "$ONEYAML_ARTIFACTS/bin/$project/release_net8.0"
+            "$DOTNET_ROOT/dotnet" exec --roll-forward Major "$project.dll" || status=1
+          done
+          exit $status
+
+  # Packs the three packages and checks what a user would receive: a readme in each, and the exact
+  # OneYaml dependency in both compat packages (they use internals of OneYaml).
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Keep build output out of the checkout
+        run: echo "ONEYAML_ARTIFACTS=$RUNNER_TEMP/artifacts" >> "$GITHUB_ENV"
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.4xx
+      # Build once and pack the built binaries, the same way the release workflow does.
+      - name: Build
+        run: dotnet build OneYaml.slnx -c Release
+      - name: Pack
+        run: |
+          for project in src/OneYaml src/OneYaml.Compat.YamlDotNet src/OneYaml.Compat.SharpYaml; do
+            dotnet pack "$project" -c Release --no-build -o "$RUNNER_TEMP/packages" -p:IncludeSymbols=true -p:SymbolPackageFormat=snupkg
+          done
+          ls -l "$RUNNER_TEMP/packages"
+      - name: Check the packages
+        run: |
+          cd "$RUNNER_TEMP/packages"
+          version=$(dotnet msbuild "$GITHUB_WORKSPACE/src/OneYaml" -getProperty:PackageVersion | tr -d '[:space:]')
+          for id in OneYaml OneYaml.Compat.YamlDotNet OneYaml.Compat.SharpYaml; do
+            pkg="$id.$version.nupkg"
+            test -f "$pkg" || { echo "::error::$pkg was not produced"; exit 1; }
+            test -f "$id.$version.snupkg" || { echo "::error::$id.$version.snupkg was not produced"; exit 1; }
+            unzip -p "$pkg" "$id.nuspec" | grep -q "<readme>README.md</readme>" || { echo "::error::$pkg declares no readme"; exit 1; }
+            unzip -l "$pkg" | grep -q " README.md$" || { echo "::error::$pkg does not contain README.md"; exit 1; }
+          done
+          unzip -l "OneYaml.$version.nupkg" | grep -q "analyzers/dotnet/cs/OneYaml.SourceGeneration.dll" || { echo "::error::the source generator is not in the OneYaml package"; exit 1; }
+          for id in OneYaml.Compat.YamlDotNet OneYaml.Compat.SharpYaml; do
+            deps=$(unzip -p "$id.$version.nupkg" "$id.nuspec" | grep '<dependency id="OneYaml"' || true)
+            echo "$deps"
+            exact=$(echo "$deps" | grep -cF "version=\"[$version]\"" || true)
+            total=$(echo "$deps" | wc -l)
+            [ "$exact" -eq "$total" ] && [ "$exact" -ge 1 ] || { echo "::error::$id does not depend on exactly OneYaml [$version]"; exit 1; }
+          done
+
+  # Publishes the smoke program with native AOT (warnings as errors) and runs it. The runner image
+  # carries the native toolchain; the step installs it only if it is missing.
+  aot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Keep build output out of the checkout
+        run: echo "ONEYAML_ARTIFACTS=$RUNNER_TEMP/artifacts" >> "$GITHUB_ENV"
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          dotnet-version: 10.0.4xx
+      - name: Native toolchain
+        run: |
+          if ! command -v clang >/dev/null || ! dpkg -s zlib1g-dev >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq clang zlib1g-dev
+          fi
+      - name: Publish and run
+        run: tests/OneYaml.AotSmoke/run.sh
