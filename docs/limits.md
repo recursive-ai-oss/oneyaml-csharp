@@ -98,7 +98,7 @@ catch (YamlException e)
 }
 ```
 
-The depth is checked before any binder or converter frame runs, so the depth of the call stack is bounded too. A stack overflow ends a .NET process and cannot be caught, which is why the default depth is 1,000 and not higher. A known issue of this version: writing a value nested more than about 450 levels deep can be refused with a `Limit` error on a thread with a 1 MB stack, mostly on .NET 10, before the depth of 1,000 is reached. Reading a value nested almost 1,000 levels deep can be refused the same way.
+The depth is checked before any binder or converter frame runs, so the depth of the call stack is bounded too. A stack overflow ends a .NET process and cannot be caught, which is why the default depth is 1,000 and not higher. A known issue of this version: on a thread with a 1 MB stack, a deeply nested value can be refused with a `Limit` error before the depth of 1,000 is reached, on some runs and not on others. On .NET 10, writing was refused from about 500 levels for polymorphic values, and from about 650 for classes, objects held in `object` members and extension data, through `OneYaml.Compat.SharpYaml` too. On .NET 8, writing was refused from about 750 levels for polymorphic values and from about 900 for objects and extension data, and reading classes told apart by a tag from about 890. These are measurements on x64, not guarantees.
 
 ## Changing one bound
 

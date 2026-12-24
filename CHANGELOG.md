@@ -14,7 +14,10 @@ A security fix. Upgrade if your program edits or patches YAML documents and the 
 
 ### Known issues
 
-- The issue with deeply nested values listed under 1.2.2 is not fixed yet; this release has only the fix above. Writing a value nested more than about 450 levels deep can be refused with a `Limit` error on a thread with a 1 MB stack, mostly on .NET 10, before the documented depth of 1,000 is reached. Reading a value nested almost 1,000 levels deep can be refused the same way.
+- Deeply nested values can still be refused with a `Limit` error on a thread with a 1 MB stack before the documented depth of 1,000 is reached. This is the issue listed under 1.2.2, and this release does not fix it. It depends on what the process has run before, so the same call can succeed one time and be refused another. What we have measured, on x64:
+  - writing on .NET 10: polymorphic values from about 500 levels; classes, objects held in `object` members and extension data from about 650, through `OneYaml.Compat.SharpYaml` too;
+  - writing on .NET 8: polymorphic values from about 750 levels; objects held in `object` members and extension data from about 900;
+  - reading on .NET 8: classes told apart by a tag (`YamlDiscriminatorKind.Tag`) from about 890 levels.
 
 ## [1.2.2] - 2026-12-24
 

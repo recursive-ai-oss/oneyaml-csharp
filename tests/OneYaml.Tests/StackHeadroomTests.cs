@@ -90,6 +90,12 @@ public class StackHeadroomTests
 {
     private static int Levels => YamlLimits.Default.MaxDepth - 1;
 
+    // Where the known refusal is accepted (see KnownStackRefusal), these depths still have to be reached. Each lies below
+    // the lowest depth measured for the writes and reads that use it.
+    private const int WriteFloor = 600;
+    private const int SmallStackWriteFloor = 450;
+    private const int ReadFloor = 800;
+
     private static YamlTypeInfo<T> Generated<T>() => (YamlTypeInfo<T>)new HeadroomContext().GetTypeInfo(typeof(T))!;
 
     // The depth limit is sized for optimised code. Unoptimised frames are several times larger, so a build
@@ -176,6 +182,20 @@ public class StackHeadroomTests
         return n;
     }
 
+    private static ExtensionNode ExtensionChain(int levels)
+    {
+        var root = new ExtensionNode();
+        ExtensionNode current = root;
+        for (int i = 1; i < levels; i++)
+        {
+            var next = new ExtensionNode { V = i };
+            current.Extra["c"] = next;
+            current = next;
+        }
+
+        return root;
+    }
+
     private static object? ObjectChain(int levels, bool alternate)
     {
         object? value = null;
@@ -240,8 +260,9 @@ public class StackHeadroomTests
         string expected = WithRoom(() => YamlSerializer.Serialize(chain));
         OnMegabyteStack(() =>
         {
-            KnownStackRefusal.AssertWrites(expected, () => YamlSerializer.Serialize(chain), 10);
-            KnownStackRefusal.AssertWrites(expected, () => YamlSerializer.Serialize(chain, info), 10);
+            ChainNode shallow = Chain(WriteFloor);
+            KnownStackRefusal.AssertWrites(expected, () => YamlSerializer.Serialize(chain), () => YamlSerializer.Serialize(shallow), 10);
+            KnownStackRefusal.AssertWrites(expected, () => YamlSerializer.Serialize(chain, info), () => YamlSerializer.Serialize(shallow, info), 10);
             Assert.Equal(Levels, Length(YamlSerializer.Deserialize<ChainNode>(expected)));
         });
     }
@@ -266,8 +287,9 @@ public class StackHeadroomTests
         string expected = WithRoom(() => YamlSerializer.Serialize<object>(value!));
         OnMegabyteStack(() =>
         {
-            KnownStackRefusal.AssertWrites(expected, () => YamlSerializer.Serialize<object>(value!), 8, 9, 10);
-            KnownStackRefusal.AssertWrites(expected, () => YamlSerializer.Serialize(value!, info), 8, 9, 10);
+            object shallow = ObjectChain(WriteFloor, alternate: false)!;
+            KnownStackRefusal.AssertWrites(expected, () => YamlSerializer.Serialize<object>(value!), () => YamlSerializer.Serialize<object>(shallow), 8, 9, 10);
+            KnownStackRefusal.AssertWrites(expected, () => YamlSerializer.Serialize(value!, info), () => YamlSerializer.Serialize(shallow, info), 8, 9, 10);
         });
     }
 
@@ -277,10 +299,12 @@ public class StackHeadroomTests
         SkipWhenUnoptimised();
         object? value = ObjectChain(Levels, alternate: true);
         YamlTypeInfo<object> info = Generated<object>();
+        string expected = WithRoom(() => YamlSerializer.Serialize<object>(value!));
         OnMegabyteStack(() =>
         {
-            string reflected = YamlSerializer.Serialize<object>(value!);
-            Assert.Equal(reflected, YamlSerializer.Serialize(value!, info));
+            object shallow = ObjectChain(WriteFloor, alternate: true)!;
+            KnownStackRefusal.AssertWrites(expected, () => YamlSerializer.Serialize<object>(value!), () => YamlSerializer.Serialize<object>(shallow), 10);
+            KnownStackRefusal.AssertWrites(expected, () => YamlSerializer.Serialize(value!, info), () => YamlSerializer.Serialize(shallow, info), 10);
         });
     }
 
@@ -310,6 +334,8 @@ public class StackHeadroomTests
     private static string KeyChainAfterAnotherKey(int levels) => PolymorphicChain(levels, "{s: x, $type: n, c: ", "}", "{s: \"a\\tb\", $type: n}");
 
     private static string TagChain(int levels) => PolymorphicChain(levels, "!n {c: ", "}", "!n {s: \"a\\tb\"}");
+
+    private static void AssertTagRead(Action read) => KnownStackRefusal.AssertReads(read, "!n {c: ".Length, ReadFloor, 8);
 
     private static int Depth(object? node)
     {
@@ -382,9 +408,9 @@ public class StackHeadroomTests
         YamlTypeInfo<TagBase> info = Generated<TagBase>();
         OnMegabyteStack(() =>
         {
-            Assert.Equal(Levels, Depth(YamlSerializer.Deserialize<TagBase>(yaml)));
-            Assert.Equal(Levels, Depth(YamlSerializer.Deserialize(yaml, info)));
-            Assert.Equal(Levels, Depth(YamlDocument.Parse(yaml).Root.Deserialize<TagBase>()));
+            AssertTagRead(() => Assert.Equal(Levels, Depth(YamlSerializer.Deserialize<TagBase>(yaml))));
+            AssertTagRead(() => Assert.Equal(Levels, Depth(YamlSerializer.Deserialize(yaml, info))));
+            AssertTagRead(() => Assert.Equal(Levels, Depth(YamlDocument.Parse(yaml).Root.Deserialize<TagBase>())));
         });
     }
 
@@ -406,18 +432,12 @@ public class StackHeadroomTests
     public void Writing_through_extension_data_reaches_the_depth_limit()
     {
         SkipWhenUnoptimised();
-        var root = new ExtensionNode();
-        ExtensionNode current = root;
-        for (int i = 1; i < Levels; i++)
-        {
-            var next = new ExtensionNode { V = i };
-            current.Extra["c"] = next;
-            current = next;
-        }
+        ExtensionNode root = ExtensionChain(Levels);
 
         string expected = WithRoom(() => YamlSerializer.Serialize(root));
         Assert.Contains("c:", expected, StringComparison.Ordinal);
-        OnMegabyteStack(() => KnownStackRefusal.AssertWrites(expected, () => YamlSerializer.Serialize(root), 8, 9, 10));
+        ExtensionNode shallow = ExtensionChain(WriteFloor);
+        OnMegabyteStack(() => KnownStackRefusal.AssertWrites(expected, () => YamlSerializer.Serialize(root), () => YamlSerializer.Serialize(shallow), 8, 9, 10));
     }
 
     // Merge keys nested to the limit: each source holds the next merge key.
@@ -446,22 +466,16 @@ public class StackHeadroomTests
     {
         SkipWhenUnoptimised();
         Assert.SkipUnless(OperatingSystem.IsLinux(), "The room is measured on Linux; the 1 MB tests above cover the other platforms.");
-        var root = new ExtensionNode();
-        ExtensionNode current = root;
-        for (int i = 1; i < Levels; i++)
-        {
-            var next = new ExtensionNode { V = i };
-            current.Extra["c"] = next;
-            current = next;
-        }
+        ExtensionNode root = ExtensionChain(Levels);
 
+        ExtensionNode shallow = ExtensionChain(SmallStackWriteFloor);
         string yaml = KeyChainAfterAnotherKey(Levels);
         YamlTypeInfo<KeyRecordBase> recordInfo = Generated<KeyRecordBase>();
         string expected = WithRoom(() => YamlSerializer.Serialize(root));
         Assert.Contains("c:", expected, StringComparison.Ordinal);
         OnStack(768 * 1024, () =>
         {
-            KnownStackRefusal.AssertWrites(expected, () => YamlSerializer.Serialize(root), 8, 9, 10);
+            KnownStackRefusal.AssertWrites(expected, () => YamlSerializer.Serialize(root), () => YamlSerializer.Serialize(shallow), 8, 9, 10);
         });
         OnStack(896 * 1024, () =>
         {

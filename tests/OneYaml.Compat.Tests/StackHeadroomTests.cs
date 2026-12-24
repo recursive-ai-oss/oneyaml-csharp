@@ -180,7 +180,9 @@ public class CompatStackHeadroomTests
         OnMegabyteStack(() =>
         {
             Assert.Equal(Levels + 1, Length(Cs.YamlSerializer.Deserialize<HeadroomChain>(yaml, options)));
-            global::OneYaml.Tests.KnownStackRefusal.AssertWrites(expected, () => Cs.YamlSerializer.Serialize(chain, options), 10);
+            // Where the known refusal is accepted (see KnownStackRefusal), 600 levels still have to be written.
+            HeadroomChain shallow = Chain(600);
+            global::OneYaml.Tests.KnownStackRefusal.AssertWrites(expected, () => Cs.YamlSerializer.Serialize(chain, options), () => Cs.YamlSerializer.Serialize(shallow, options), 10);
             Assert.Equal(Levels, Length(Cs.YamlSerializer.Deserialize<HeadroomChain>(expected, options)));
         });
     }
