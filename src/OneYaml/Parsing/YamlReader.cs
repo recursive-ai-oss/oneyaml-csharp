@@ -56,6 +56,11 @@ internal ref partial struct YamlReader
     private int[]? _tagDirectives;
     private int _tagDirectiveCount;
 
+    // The written-out length of the tags that use a declared handle. It counts against the alias byte budget,
+    // together with what aliases have been charged.
+    private long _declaredTagBytes;
+    private long _aliasBytes;
+
     // Pending node properties while a node event is being built.
     private int _anchorStart;
     private int _anchorLength;
@@ -1052,11 +1057,48 @@ internal ref partial struct YamlReader
             }
 
             _tagPrefix = found;
+            if (found >= 0)
+            {
+                ChargeDeclaredTag();
+            }
         }
 
         SkipToken();
         PeekKind();
     }
+
+    // Charged when the tag is read, before anyone can ask for its text. The token is still the tag.
+    private void ChargeDeclaredTag()
+    {
+        _declaredTagBytes += WrittenTagLength();
+        if (_declaredTagBytes + _aliasBytes > _limits.AliasByteBudget(_src.Length))
+        {
+            throw LimitError(_limits.AliasBudgetMessage("Writing out the tags"), _tok.Start).AsAliasBudget();
+        }
+    }
+
+    // The prefix and suffix of the current tag, which uses a declared handle.
+    private readonly int WrittenTagLength() =>
+        _tagDirectives![(_tagPrefix * 4) + 3] - _tagDirectives[(_tagPrefix * 4) + 2] + (_tagSuffixEnd - _tagSuffixStart);
+
+    /// <summary>The written-out length of all tags read so far that use a declared handle.</summary>
+    internal readonly long DeclaredTagBytes => _declaredTagBytes;
+
+    /// <summary>The written-out length of the current node's tag when it uses a declared handle; zero otherwise.</summary>
+    internal readonly int DeclaredTagLength =>
+        _declaredTagBytes == 0 || _tagLength == 0 || _tagVerbatim || _tagPrefix < 0 ? 0 : WrittenTagLength();
+
+    /// <summary>What the anchor name and the tag of the current node cost.</summary>
+    internal readonly long PropertyCost => NodeCost.Properties(_anchorLength, DeclaredTagLength, _tagLength);
+
+    /// <summary>Tells the reader what aliases have been charged, which declared tags share a budget with.</summary>
+    internal long AliasBytes
+    {
+        set => _aliasBytes = value;
+    }
+
+    /// <summary>For a reader that replays a document: the tags were counted when the document was parsed.</summary>
+    internal void CarryDeclaredTags(long bytes) => _declaredTagBytes = bytes;
 
     private void EmitScalar(in Token t)
     {

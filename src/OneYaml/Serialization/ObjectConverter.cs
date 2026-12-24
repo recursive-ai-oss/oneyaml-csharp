@@ -639,7 +639,7 @@ internal sealed class ObjectConverter<T> : YamlConverter<T>
     private static void SkipDiscriminator(ref Utf8YamlReader reader, ref SkippedKeys skipped, int keyStart)
     {
         SkipKey key = SkippedKeys.Capture(ref reader);
-        if (!reader.Read())
+        if (!reader.ReadUnused())
         {
             throw reader.Error(YamlErrorCategory.Syntax, "The mapping ends without a value.");
         }
@@ -703,7 +703,7 @@ internal sealed class ObjectConverter<T> : YamlConverter<T>
     private static void SkipUnmapped(ref Utf8YamlReader reader, YamlSerializerOptions options, ref SkippedKeys skipped, int keyStart)
     {
         SkipKey skippedKey = SkippedKeys.Capture(ref reader);
-        if (!reader.Read())
+        if (!reader.ReadUnused())
         {
             throw reader.Error(YamlErrorCategory.Syntax, "The mapping ends without a value.");
         }

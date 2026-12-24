@@ -5,17 +5,22 @@ namespace OneYaml.Compat.Tests;
 
 public class SharedTagTests
 {
+    // These inputs write out far more tag text than the alias byte budget allows, so it is turned off: what is
+    // measured here is that the text is not built per node.
+    private static readonly global::OneYaml.YamlLimits NoByteBudget =
+        global::OneYaml.YamlLimits.Default with { AliasByteFloor = long.MaxValue };
+
     [Fact]
     public void Nodes_that_write_one_tag_do_not_each_hold_the_resolved_string()
     {
         string prefix = new('a', 100_000);
         string yaml = "%TAG !e! tag:x,2000:" + prefix + "\n---\n" + string.Concat(Enumerable.Repeat("- !e!x a\n- !e!y b\n", 1000));
         var warm = new Cm.YamlStream();
-        warm.Load(new StringReader(yaml));
+        warm.Load(new StringReader(yaml), NoByteBudget);
 
         long before = GC.GetAllocatedBytesForCurrentThread();
         var stream = new Cm.YamlStream();
-        stream.Load(new StringReader(yaml));
+        stream.Load(new StringReader(yaml), NoByteBudget);
         long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
 
         // 2,000 nodes with a 100,000-character prefix held one 200 KB string each: 400 MB.
@@ -47,7 +52,7 @@ public class SharedTagTests
     private static Cm.YamlStream Load(string yaml)
     {
         var stream = new Cm.YamlStream();
-        stream.Load(new StringReader(yaml));
+        stream.Load(new StringReader(yaml), NoByteBudget);
         return stream;
     }
 

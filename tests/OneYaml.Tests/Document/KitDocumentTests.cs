@@ -247,11 +247,22 @@ public class KitDocumentTests
         byte[]? first = null;
         foreach (Action<YamlDocument> run in forms)
         {
-            using YamlDocument doc = YamlDocument.Parse(input, options);
             // A bounded case allows the limit error, and, when the case lists one, the accepted result as well.
             // Any other error means the work was refused for another reason.
             JsonElement accept = default;
             bool acceptsResult = kind == "bounded" && expect.TryGetProperty("accept", out accept);
+            YamlDocument parsed;
+            try
+            {
+                parsed = YamlDocument.Parse(input, options);
+            }
+            catch (YamlException ex) when (acceptsResult && ex.Category == YamlErrorCategory.Limit)
+            {
+                // Refused while reading, before there is a document to edit.
+                continue;
+            }
+
+            using YamlDocument doc = parsed;
             if (kind == "error" || (kind == "bounded" && !acceptsResult))
             {
                 long allocatedBefore = GC.GetAllocatedBytesForCurrentThread();

@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using System.Collections.Generic;
 using OneYaml.Emitting;
 using OneYaml.Parsing;
 using OneYaml.Text;
@@ -28,6 +29,9 @@ internal sealed partial class DocState : IDisposable
     private int[] _props;
     private DocInfo[] _docs;
     private int[] _comments;
+
+    // The written-out length, by property row, of the tags that use a declared handle. Null without such tags.
+    private int[]? _declaredTags;
 
     private DocState(byte[] buf, int length, YamlEncoding encoding, bool hasBom, bool allowDuplicateKeys)
     {
@@ -66,6 +70,9 @@ internal sealed partial class DocState : IDisposable
     internal int NodeCapacity => _nodes.Length;
 
     public int DocCount { get; private set; }
+
+    /// <summary>The written-out length of all tags that use a declared handle.</summary>
+    public long DeclaredTagBytes { get; private set; }
 
     /// <summary>Whether the stream holds no document and <see cref="DocCount"/> counts the empty one made up for edits.</summary>
     public bool NoRealDocument { get; private set; }
@@ -112,6 +119,33 @@ internal sealed partial class DocState : IDisposable
         int p = _nodes[node].Props;
         return p < 0 || _props[(p * PropWidth) + 2] < 0 ? TagClass.None : (TagClass)_props[(p * PropWidth) + 5];
     }
+
+    /// <summary>The written-out length of the node's tag when it uses a declared handle; zero otherwise.</summary>
+    public int DeclaredTagLength(int node)
+    {
+        int p = _nodes[node].Props;
+        return _declaredTags is null || p < 0 || p >= _declaredTags.Length ? 0 : _declaredTags[p];
+    }
+
+    /// <summary>The bytes of a scalar's content in the text, or of an alias; zero for a collection.</summary>
+    public int ValueCost(int node)
+    {
+        ref readonly CstNode n = ref N(node);
+        if (n.Kind != NodeKind.Scalar)
+        {
+            return n.Kind == NodeKind.Alias ? n.End - n.Start : 0;
+        }
+
+        NodeReplay.ContentOf(this, in n, out int start, out int end);
+        return OneYaml.NodeCost.Value(Text.Slice(start, end - start), (ScalarStyle)n.Style, (n.Flags & NodeFlags.Escaped) != 0);
+    }
+
+    /// <summary>What the anchor name and the tag of a node cost.</summary>
+    public long PropertyCost(int node) =>
+        OneYaml.NodeCost.Properties(AnchorName(node).Length, DeclaredTagLength(node), HasTag(node) ? RawTag(node).Length : 0);
+
+    /// <summary>The cost of one node, not counting nodes below it.</summary>
+    public long NodeCost(int node) => OneYaml.NodeCost.Of(ValueCost(node), PropertyCost(node));
 
     /// <summary>The anchor name (without <c>&amp;</c>) of a node, empty when it has none.</summary>
     public ReadOnlySpan<byte> AnchorName(int node)
@@ -181,14 +215,32 @@ internal sealed partial class DocState : IDisposable
         return true;
     }
 
-    // Looks for the document's %TAG directive naming the handle; the directives sit between the previous
-    // document and the "---" that starts this one.
+    // Each document's %TAG lines as (handle start, handle length, prefix start, prefix length), read when a tag of
+    // that document is first resolved, so that resolving many tags does not scan the header many times.
+    private int[]?[]? _directiveTables;
+
+    [ThreadStatic]
+    private static int t_directiveLines;
+
+    /// <summary>How many header lines were read for directives on this thread; a test reads it to see each is read once.</summary>
+    internal static int DirectiveLinesReadOnThisThread => t_directiveLines;
+
     private void FindDirectivePrefix(int node, ReadOnlySpan<byte> handle, ref int prefixStart, ref int prefixLength)
     {
+        // The last document whose root is at or before the node.
         int d = 0;
-        while (d + 1 < DocCount && _docs[d + 1].Root <= node)
+        int last = DocCount - 1;
+        while (d < last)
         {
-            d++;
+            int mid = (d + last + 1) >> 1;
+            if (_docs[mid].Root <= node)
+            {
+                d = mid;
+            }
+            else
+            {
+                last = mid - 1;
+            }
         }
 
         if (!_docs[d].ExplicitStart)
@@ -196,12 +248,31 @@ internal sealed partial class DocState : IDisposable
             return;
         }
 
+        int[]?[] tables = _directiveTables ??= new int[]?[DocCount];
+        int[] table = tables[d] ??= ReadDirectives(d);
+        ReadOnlySpan<byte> src = Text;
+        for (int i = 0; i < table.Length; i += 4)
+        {
+            if (src.Slice(table[i], table[i + 1]).SequenceEqual(handle))
+            {
+                prefixStart = table[i + 2];
+                prefixLength = table[i + 3];
+                return;
+            }
+        }
+    }
+
+    // The directives sit between the previous document and the "---" that starts this one.
+    private int[] ReadDirectives(int d)
+    {
+        var table = new List<int>();
         ReadOnlySpan<byte> src = Text;
         int from = d == 0 ? 0 : _docs[d - 1].EndPos;
         int pos = from;
         int end = from + Math.Max(0, _docs[d].StartPos - from);
         while (pos < end)
         {
+            t_directiveLines++;
             ReadOnlySpan<byte> rest0 = src[pos..end];
             int eol = rest0.IndexOf((byte)'\n');
             int lineLength = eol < 0 ? rest0.Length : eol;
@@ -215,17 +286,20 @@ internal sealed partial class DocState : IDisposable
 
             ReadOnlySpan<byte> rest = line[4..].TrimStart(" \t"u8);
             int h = rest.IndexOfAny((byte)' ', (byte)'\t');
-            if (h <= 0 || !rest[..h].SequenceEqual(handle))
+            if (h <= 0)
             {
                 continue;
             }
 
             ReadOnlySpan<byte> after = rest[h..].TrimStart(" \t"u8);
             int e = after.IndexOfAny((byte)' ', (byte)'\t', (byte)'\r');
-            prefixLength = e < 0 ? after.Length : e;
-            prefixStart = lineStart + (line.Length - after.Length);
-            return;
+            table.Add(lineStart + (line.Length - rest.Length));
+            table.Add(h);
+            table.Add(lineStart + (line.Length - after.Length));
+            table.Add(e < 0 ? after.Length : e);
         }
+
+        return [.. table];
     }
 
     /// <summary>Where the node's first property starts, or its own start when it has none.</summary>
@@ -259,24 +333,95 @@ internal sealed partial class DocState : IDisposable
         return end;
     }
 
-    /// <summary>The expansion sizes a read through aliases worked out for this state, returned to the pool on <see cref="Dispose"/>.</summary>
-    internal NodeReplay.ExpansionSizes? ExpansionCache
+    private int _givenNodes;
+    private int _givenLength;
+
+    /// <summary>
+    /// The nodes a budget the documents share is worked out from: what the file gave and what the program wrote, at
+    /// its largest. What patches and edits copied from the file is left out, and shortening it takes nothing away.
+    /// </summary>
+    internal int GivenNodes => _givenNodes != 0 ? _givenNodes : NodeCount;
+
+    /// <summary>The same for the length of the text in bytes.</summary>
+    internal int GivenLength => _givenLength != 0 ? _givenLength : Length;
+
+    /// <summary>
+    /// Carries the figures of the state an edit started from over to the one it made: they rise to what that one
+    /// holds apart from copies, and never fall.
+    /// </summary>
+    internal void TakeGiven(int nodes, int length, long ownNodes, long ownLength)
     {
-        get => _cache?.Expansion;
-        set
+        _givenNodes = (int)Math.Min(int.MaxValue, Math.Max(nodes, ownNodes));
+        _givenLength = (int)Math.Min(int.MaxValue, Math.Max(length, ownLength));
+    }
+
+    /// <summary>Raises the given figures to these, where they are larger.</summary>
+    internal void KeepGiven(long nodes, long length)
+    {
+        _givenNodes = (int)Math.Min(int.MaxValue, Math.Max(GivenNodes, nodes));
+        _givenLength = (int)Math.Min(int.MaxValue, Math.Max(GivenLength, length));
+    }
+
+    /// <summary>
+    /// What the documents have used of a budget they share; <see langword="null"/> until something shares one.
+    /// The document hands it on to the state an edit makes.
+    /// </summary>
+    internal SharedUse? Use;
+
+    /// <summary>The count the documents share under these limits, or <see langword="null"/> when each has its own.</summary>
+    internal SharedUse? SharedBy(YamlLimits limits)
+    {
+        // A stream of one document has nobody to share with, and pays nothing here.
+        if (!limits.SharesAliasBudget || DocCount <= 1)
         {
-            // Both live in one object that exists only once either is needed, so a state that is only read carries a single reference.
-            if (value is not null || _cache is not null)
+            return null;
+        }
+
+        return Use ?? System.Threading.Interlocked.CompareExchange(ref Use, new SharedUse(DocCount), null) ?? Use;
+    }
+
+    /// <summary>The index of the document a node stands in.</summary>
+    internal int DocumentOf(int node)
+    {
+        int at = N(node).Start;
+        int d = 0;
+        int last = DocCount - 1;
+        while (d < last)
+        {
+            int mid = (d + last + 1) >> 1;
+            if (Doc(mid).StartPos <= at)
             {
-                EnsureCache().Expansion = value;
+                d = mid;
             }
+            else
+            {
+                last = mid - 1;
+            }
+        }
+
+        return d;
+    }
+
+    /// <summary>What reading this text through its aliases has cost, and what its anchored nodes stand for.</summary>
+    internal AliasReads Reads
+    {
+        get
+        {
+            MapCache cache = EnsureCache();
+            return cache.Reads ?? System.Threading.Interlocked.CompareExchange(ref cache.Reads, new AliasReads(), null) ?? cache.Reads;
+        }
+    }
+
+    private void DropReads()
+    {
+        if (_cache is not null)
+        {
+            _cache.Reads = null;
         }
     }
 
     public void Dispose()
     {
-        ExpansionCache?.Release();
-        ExpansionCache = null;
         ReleaseCache();
         Return(ref _buf);
         _held = false;
@@ -358,6 +503,8 @@ internal sealed partial class DocState : IDisposable
     private void Parse(YamlLimits limits)
     {
         _maxIntegerDigits = limits.MaxIntegerDigits;
+        _declaredTags = null;
+        _directiveTables = null;
         ReadOnlySpan<byte> src = Text;
         // Guess the node count from the text so the array rarely has to grow, and so a text of comments or
         // long scalars does not hold storage it will never fill (a document keeps this array for as long as
@@ -601,6 +748,7 @@ internal sealed partial class DocState : IDisposable
                 }
             }
 
+            DeclaredTagBytes = reader.DeclaredTagBytes;
             CommentCount = reader.CommentCount;
             if (CommentCount > 0)
             {
@@ -723,6 +871,16 @@ internal sealed partial class DocState : IDisposable
         _props[at + 3] = tLen;
         _props[at + 4] = first;
         _props[at + 5] = tagClass;
+        if (reader.DeclaredTagLength is int written and > 0)
+        {
+            if (_declaredTags is null || row >= _declaredTags.Length)
+            {
+                Array.Resize(ref _declaredTags, Math.Max(16, (row + 1) * 2));
+            }
+
+            _declaredTags[row] = written;
+        }
+
         PropCountRows++;
         _ = src;
         return row;

@@ -34,9 +34,16 @@ public sealed class YamlDocument : IDisposable
     private DocState? _state;
     private readonly YamlLimits _limits;
     private int _editCount;
+
+    // What patches and edits have copied from the file into itself: nodes and bytes, less what a copy replaced.
+    private long _copiedNodes;
+    private long _copiedBytes;
+
+    // The size the running edit began with, and whether the value it writes was copied from this document.
+    private (int Nodes, int Length) _before;
+    private bool _writesCopy;
     private WeakReference<EditEpoch>? _head;
     private DocumentList? _documents;
-    private AliasBudget _walk;
     private YamlSerializerOptions? _bindOptions;
 
     private readonly string? _sourceName;
@@ -46,7 +53,6 @@ public sealed class YamlDocument : IDisposable
         _state = state;
         _limits = limits;
         _sourceName = sourceName;
-        ResetWalk();
     }
 
     /// <summary>The documents of the stream, in order. A stream with no document (an empty text, or only comments) has none.</summary>
@@ -57,28 +63,21 @@ public sealed class YamlDocument : IDisposable
     /// null, and the first write to it makes the document.
     /// </summary>
     /// <remarks>
-    /// Every call starts a new alias budget (the nodes and bytes that reading through aliases may expand to),
-    /// shared by all views reached from the root it returns. A reader that lives long should take the root
-    /// again for each operation instead of reusing one view, or its reads add up against a single budget.
+    /// Reading through aliases is counted against the document's alias budget: each alias once, however often and by
+    /// whatever call it is read. Editing the document starts the count again.
     /// </remarks>
     public YamlNode Root
     {
         get
         {
             DocState s = State;
-            ResetWalk();
-            return new YamlNode(this, s.Doc(0).Root, Track(), false);
+            return new YamlNode(this, s.Doc(0).Root, Track(), -1, false);
         }
     }
 
     internal YamlLimits Limits => _limits;
 
     internal string? SourceName => _sourceName;
-
-    // The alias budget of the walk that started at the last root taken, shared by every view derived from it.
-    internal ref AliasBudget Walk => ref _walk;
-
-    internal void ResetWalk() => _walk = new AliasBudget(State, _limits);
 
     // Options for reading scalars through the binder's converters, carrying this document's limits.
     internal YamlSerializerOptions BindOptions => _bindOptions ??= ReferenceEquals(_limits, YamlLimits.Default) ? YamlSerializerOptions.Default : new YamlSerializerOptions { Limits = _limits, SourceName = _sourceName };
@@ -432,8 +431,12 @@ public sealed class YamlDocument : IDisposable
     }
 
     // Notes the edits of the operation that is about to run, when views exist that have to follow them.
-    internal void BeginEdit(DocState s)
+    internal void BeginEdit(DocState s, ValueTree? value = null)
     {
+        // The figures a shared budget comes from are settled before the edit changes anything.
+        s.KeepGiven(s.NodeCount - _copiedNodes, s.Length - _copiedBytes);
+        _before = (s.NodeCount, s.Length);
+        _writesCopy = value?.HoldsCopyFrom(this) ?? false;
         // An edit made in place hands the same state back, so the trace keeps the node count the edit began with.
         s.Trace = ViewsMayExist(out _) ? new EditTrace { NodesBefore = s.NodeCount } : null;
         s.TakeChangedInPlace();
@@ -442,9 +445,9 @@ public sealed class YamlDocument : IDisposable
     // Begins an edit that works on the document's own state instead of a copy of it, which for a large document is
     // what the edit costs. The state is the one the edit reads and changes; if the edit fails it is put back as it was.
     // Use it in a using declaration, so that the state is shared by readers again however the edit ends.
-    internal EditScope BeginInPlaceEdit(DocState s)
+    internal EditScope BeginInPlaceEdit(DocState s, ValueTree? value = null)
     {
-        BeginEdit(s);
+        BeginEdit(s, value);
         s.BeginSingleEdit();
         return new EditScope(s);
     }
@@ -460,6 +463,14 @@ public sealed class YamlDocument : IDisposable
 
         public void Dispose() => _state.EndSingleEdit();
     }
+
+    // Where the documents share the alias budget, an edit counts towards it as a read does: the most any one edit of
+    // the document counted. Elsewhere the engine keeps each edit's own budget, and this does nothing.
+    internal EditBudget.Scope Count(DocState s, int document) =>
+        document < 0 || document >= s.DocCount || s.SharedBy(_limits) is null ? default : EditBudget.Enter(s, _limits, document);
+
+    // The same for an edit of a node.
+    internal EditBudget.Scope CountAt(DocState s, int node) => s.SharedBy(_limits) is null ? default : Count(s, s.DocumentOf(node));
 
     // Patches report a document index outside the stream as a patch error, like every other way a patch can fail.
     private DocState CurrentForPatch(int document)
@@ -484,6 +495,19 @@ public sealed class YamlDocument : IDisposable
         }
 
         _editCount++;
+        if (_writesCopy)
+        {
+            // What the edit added is a copy of what the file already held.
+            _copiedNodes += next.NodeCount - _before.Nodes;
+            _copiedBytes += next.Length - _before.Length;
+            _writesCopy = false;
+        }
+
+        if (old is not null)
+        {
+            next.TakeGiven(old.GivenNodes, old.GivenLength, next.NodeCount - _copiedNodes, next.Length - _copiedBytes);
+        }
+
         if (old is not null && ViewsMayExist(out EditEpoch? head))
         {
             // The edits the operation noted must account for every node that appeared or went; if they do
@@ -497,12 +521,12 @@ public sealed class YamlDocument : IDisposable
 
         if (!inPlace)
         {
+            next.Use = old?.Use;
             old?.Dispose();
         }
 
         next.Trace = null;
         _state = next;
-        ResetWalk();
     }
 
     /// <summary>
@@ -564,8 +588,11 @@ public sealed class YamlDocument : IDisposable
     private void Write(in Pointer p, ValueTree v, int document, PointerOps.Mode mode)
     {
         DocState s = Current(document);
-        using EditScope scope = BeginInPlaceEdit(s);
-        Swap(PointerOps.Write(s, _limits, document, p, v, mode));
+        using EditScope scope = BeginInPlaceEdit(s, v);
+        using EditBudget.Scope count = Count(s, document);
+        DocState next = PointerOps.Write(s, _limits, document, p, v, mode);
+        count.Done();
+        Swap(next);
     }
 
     /// <summary>
@@ -679,7 +706,15 @@ public sealed class YamlDocument : IDisposable
     {
         DocState s = CurrentForPatch(document);
         BeginEdit(s);
-        Swap(PatchEngine.Apply(s, _limits, document, steps));
+        using EditBudget.Scope count = Count(s, document);
+        (long Nodes, long Bytes) copied = default;
+        DocState next = PatchEngine.Apply(s, _limits, document, steps, this, ref copied);
+        count.Done();
+
+        // Only a patch that applied gets here, so a refused one leaves nothing behind.
+        _copiedNodes += copied.Nodes;
+        _copiedBytes += copied.Bytes;
+        Swap(next);
     }
 
     /// <summary>
@@ -725,7 +760,10 @@ public sealed class YamlDocument : IDisposable
     {
         DocState s = CurrentForPatch(document);
         BeginEdit(s);
-        Swap(PatchEngine.ApplyMerge(s, _limits, document, patch));
+        using EditBudget.Scope count = Count(s, document);
+        DocState next = PatchEngine.ApplyMerge(s, _limits, document, patch);
+        count.Done();
+        Swap(next);
     }
 
     /// <summary>Removes the entry or item a pointer names.</summary>
@@ -761,14 +799,14 @@ public sealed class YamlDocument : IDisposable
     {
         Pointer p = Pointer.Parse(path);
         DocState s = Current(document);
-        int node = PointerOps.Find(s, _limits, document, p, out int failedAt, out int failedIn);
+        var budget = AliasBudget.Reading(_limits);
+        int node = PointerOps.Find(s, ref budget, document, p, out int failedAt, out int failedIn, out int through);
         if (node < 0)
         {
             throw PointerOps.Unresolved(s, p, failedAt, failedIn);
         }
 
-        ResetWalk();
-        return new YamlNode(this, node, Track(), false);
+        return new YamlNode(this, node, Track(), through, false);
     }
 
     /// <summary>Reads the node a pointer names as a CLR value. <see cref="object"/> gives the generic shapes of <see cref="YamlSerializer"/>: a mapping reads as a dictionary and a sequence as a list.</summary>
@@ -807,11 +845,11 @@ public sealed class YamlDocument : IDisposable
     {
         Pointer p = Pointer.Parse(path);
         DocState s = Current(document);
-        int node = PointerOps.Find(s, _limits, document, p);
+        var budget = AliasBudget.Reading(_limits);
+        int node = PointerOps.Find(s, ref budget, document, p, out _, out _, out int through);
         if (node >= 0 && (typeof(T) == typeof(object) || !NodeValues.IsLeafType(typeof(T))))
         {
-            ResetWalk();
-            return new YamlNode(this, node, Track(), false).TryGetValue(out value);
+            return new YamlNode(this, node, Track(), through, false).TryGetValue(out value);
         }
 
         if (node >= 0 && NodeValues.TryGet(s, node, BindOptions, out value, out _, wantError: false))
@@ -847,8 +885,7 @@ public sealed class YamlDocument : IDisposable
                     throw PointerOps.NoSuchDocument(index, count);
                 }
 
-                _doc.ResetWalk();
-                return new YamlNode(_doc, s.Doc(index).Root, _doc.Track(), false);
+                return new YamlNode(_doc, s.Doc(index).Root, _doc.Track(), -1, false);
             }
         }
 

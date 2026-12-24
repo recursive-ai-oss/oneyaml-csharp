@@ -48,4 +48,9 @@
     <WriteLinesToFile File="$(OutDir)docsync/manifest.txt" Lines="@(_DocLinkTarget->'%(RecursiveDir)%(Filename)%(Extension)')" Overwrite="true" WriteOnlyWhenDifferent="true" />
   </Target>
 
+  <!-- The reference parser stays at the version the expectations were recorded with; it reads only the tests' own input. -->
+  <ItemGroup>
+    <NuGetAuditSuppress Include="https://github.com/advisories/GHSA-r5w3-c3gf-w53h" />
+  </ItemGroup>
+
 </Project>

@@ -43,7 +43,7 @@ internal static class StateEquality
             ref readonly CstNode x = ref a.NodeH(i);
             ref readonly CstNode y = ref b.NodeH(i);
             if (x.Start != y.Start || x.End != y.End || x.Parent != y.Parent || x.Size != y.Size || x.Count != y.Count
-                || x.Aux != y.Aux || x.Kind != y.Kind || x.Style != y.Style || x.Flags != y.Flags || x.Chomp != y.Chomp
+                || AuxOf(x) != AuxOf(y) || x.Kind != y.Kind || x.Style != y.Style || x.Flags != y.Flags || x.Chomp != y.Chomp
                 || (x.Props >= 0) != (y.Props >= 0))
             {
                 return $"node {i}: {Describe(x)} vs {Describe(y)}";
@@ -79,7 +79,10 @@ internal static class StateEquality
     }
 
     private static string Describe(in CstNode n)
-        => $"{n.Kind}/{n.Flags} [{n.Start},{n.End}) parent {n.Parent} size {n.Size} count {n.Count} aux {n.Aux} style {n.Style} chomp {n.Chomp} props {n.Props >= 0}";
+        => $"{n.Kind}/{n.Flags} [{n.Start},{n.End}) parent {n.Parent} size {n.Size} count {n.Count} aux {AuxOf(n)} style {n.Style} chomp {n.Chomp} props {n.Props >= 0}";
+
+    // An alias keeps its target where other nodes keep an offset.
+    private static int AuxOf(in CstNode n) => n.Kind == NodeKind.Alias ? n.UnchargedTarget : n.Aux;
 }
 
 /// <summary>

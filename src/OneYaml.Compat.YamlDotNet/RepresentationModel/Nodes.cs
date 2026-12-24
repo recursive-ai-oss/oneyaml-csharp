@@ -390,12 +390,19 @@ public abstract class YamlNode
     /// <inheritdoc/>
     public override bool Equals(object? obj) => obj is YamlNode other && StructurallyEqual(this, other);
 
+    [ThreadStatic]
+    private static long t_charsHashed;
+
+    // How much scalar text was hashed for keys on this thread; a test reads it.
+    internal static long CharsHashedOnThisThread => t_charsHashed;
+
     /// <inheritdoc/>
     public override int GetHashCode()
     {
         if (this is YamlScalarNode only)
         {
             // The usual key is a scalar: nothing to walk.
+            t_charsHashed += only.Value?.Length ?? 0;
             return HashCode.Combine(NodeType, TagHash(), only.Value);
         }
 
@@ -617,7 +624,24 @@ internal sealed class LoadKeyComparer : IEqualityComparer<YamlNode>
 
     public int GetHashCode(YamlNode node)
     {
-        if (node is YamlScalarNode || _off)
+        if (node is YamlScalarNode)
+        {
+            // An anchored scalar can be the key of one mapping for every alias to it: hashed once for the load.
+            if (_off || node.Anchor.IsEmpty)
+            {
+                return node.GetHashCode();
+            }
+
+            _memo ??= new Dictionary<YamlNode, int>(ReferenceEqualityComparer.Instance);
+            if (!_memo.TryGetValue(node, out int known))
+            {
+                _memo.Add(node, known = node.GetHashCode());
+            }
+
+            return known;
+        }
+
+        if (_off)
         {
             return node.GetHashCode();
         }

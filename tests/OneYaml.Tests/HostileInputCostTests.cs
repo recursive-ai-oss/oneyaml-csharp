@@ -15,14 +15,17 @@ public class HostileInputCostTests
     public void A_long_tag_prefix_used_by_many_nodes_allocates_nothing_per_node()
     {
         string yaml = TaggedNodes(100_000, 2000);
-        YamlSerializer.Deserialize<object>(yaml);
+
+        // The alias byte budget refuses this much written-out tag text, so it is turned off to measure the load.
+        var options = new YamlSerializerOptions { Limits = YamlLimits.Default with { AliasByteFloor = long.MaxValue } };
+        YamlSerializer.Deserialize<object>(yaml, options);
 
         long before = GC.GetAllocatedBytesForCurrentThread();
-        object? value = YamlSerializer.Deserialize<object>(yaml);
+        object? value = YamlSerializer.Deserialize<object>(yaml, options);
         long generic = GC.GetAllocatedBytesForCurrentThread() - before;
 
         before = GC.GetAllocatedBytesForCurrentThread();
-        List<string>? typed = YamlSerializer.Deserialize<List<string>>(yaml);
+        List<string>? typed = YamlSerializer.Deserialize<List<string>>(yaml, options);
         long reflected = GC.GetAllocatedBytesForCurrentThread() - before;
 
         Assert.Equal(2000, ((List<object?>)value!).Count);

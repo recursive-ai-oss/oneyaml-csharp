@@ -128,17 +128,30 @@ public class EditBoundaryTests
         return sb.Append("c: 1\n").ToString();
     }
 
+    private static string Moves(int count) => "[" + string.Join(",", Enumerable.Range(0, count).Select(i => i % 2 == 0
+        ? "{\"op\":\"move\",\"from\":\"/a\",\"path\":\"/b\"}"
+        : "{\"op\":\"move\",\"from\":\"/b\",\"path\":\"/a\"}")) + "]";
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void An_ordinary_number_of_moves_of_a_large_subtree_passes(bool untrusted)
+    {
+        YamlLimits limits = untrusted ? YamlLimits.Untrusted : YamlLimits.Default;
+        using YamlDocument doc = YamlDocument.Parse(BigList(), new YamlDocumentOptions { Limits = limits });
+        doc.ApplyPatch(Moves(1));
+        Assert.Equal(59999L, doc.Get<long>("/b/59999"));
+        Assert.Equal(1L, doc.Get<long>("/c"));
+    }
+
     [Fact]
-    public void Repeated_moves_of_a_large_subtree_are_not_charged_as_copies()
+    public void Moves_count_what_they_move_and_are_refused_at_the_limit_with_the_document_unchanged()
     {
         string yaml = BigList();
-        string patch = "[" + string.Join(",", Enumerable.Range(0, 4).Select(i => i % 2 == 0
-            ? "{\"op\":\"move\",\"from\":\"/a\",\"path\":\"/b\"}"
-            : "{\"op\":\"move\",\"from\":\"/b\",\"path\":\"/a\"}")) + "]";
         using YamlDocument doc = YamlDocument.Parse(yaml, new YamlDocumentOptions { Limits = YamlLimits.Untrusted });
-        doc.ApplyPatch(patch);
-        Assert.Equal(59999L, doc.Get<long>("/a/59999"));
-        Assert.Equal(1L, doc.Get<long>("/c"));
+        YamlException ex = Assert.Throws<YamlException>(() => doc.ApplyPatch(Moves(4)));
+        Assert.Equal(YamlErrorCategory.Limit, ex.Category);
+        Assert.Equal(yaml, doc.ToString());
     }
 
     [Fact]

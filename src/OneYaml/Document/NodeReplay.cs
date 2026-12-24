@@ -15,64 +15,6 @@ namespace OneYaml.Documents;
 /// </summary>
 internal static class NodeReplay
 {
-    private const long Cap = 1L << 60;
-
-    // What every node stands for once its aliases are followed (nodes and bytes), made when a read first
-    // needs it and kept for the state, so many small reads of one document do not each scan all of it.
-    // The state holds only a reference; the arrays come from the pool and go back when the state is disposed.
-    [ThreadStatic]
-    private static int t_sizePasses;
-
-    /// <summary>How many times expansion sizes were worked out on this thread; a test reads it to see that reads share one pass.</summary>
-    internal static int SizePassesOnThisThread => t_sizePasses;
-
-    internal sealed class ExpansionSizes
-    {
-        public long[] Nodes = [];
-        public long[] Bytes = [];
-
-        public void Release()
-        {
-            long[] n = Nodes;
-            long[] b = Bytes;
-            Nodes = [];
-            Bytes = [];
-            if (n.Length != 0)
-            {
-                ArrayPool<long>.Shared.Return(n);
-            }
-
-            if (b.Length != 0)
-            {
-                ArrayPool<long>.Shared.Return(b);
-            }
-        }
-    }
-
-    /// <summary>The expansion sizes of a state, worked out on first use.</summary>
-    /// <param name="s">The state.</param>
-    /// <returns>The sizes, indexed by node.</returns>
-    internal static ExpansionSizes SizesOf(DocState s)
-    {
-        if (s.ExpansionCache is ExpansionSizes known)
-        {
-            return known;
-        }
-
-        var sizes = new ExpansionSizes();
-        try
-        {
-            ComputeSizes(s, out sizes.Nodes, out sizes.Bytes);
-        }
-        catch
-        {
-            sizes.Release();
-            throw;
-        }
-
-        s.ExpansionCache = sizes;
-        return sizes;
-    }
 
     /// <summary>Binds a node with the converters of a type, as the serializer binds the text of that node.</summary>
     /// <typeparam name="T">The type to read.</typeparam>
@@ -80,9 +22,10 @@ internal static class NodeReplay
     /// <param name="node">The node.</param>
     /// <param name="info">The metadata for <typeparamref name="T"/>.</param>
     /// <param name="documentLimits">The limits the document was opened with. The read keeps the stricter of these and the limits of the metadata, however the metadata was made.</param>
+    /// <param name="paid">Whether the node was reached through an alias, which paid for everything below it.</param>
     /// <param name="quiet">Whether the caller catches the error and carries on, so it need not carry a line, a column or a path.</param>
     /// <returns>The value.</returns>
-    public static T? Bind<T>(DocState s, int node, YamlTypeInfo<T> info, YamlLimits documentLimits, bool quiet = false)
+    public static T? Bind<T>(DocState s, int node, YamlTypeInfo<T> info, YamlLimits documentLimits, bool paid, bool quiet = false)
     {
         YamlSerializerOptions options = info.Options;
         options.MakeReadOnly();
@@ -93,13 +36,46 @@ internal static class NodeReplay
         AnchorBook? shared = info.ConverterBase is GenericConverter ? RecordShared(s, node, out count) : null;
         bool share = shared is not null;
         AnchorBook book = shared ?? Record(s, node, out count);
-        var reader = new Utf8YamlReader(s.Text, options, book, count, expandAliases: !share, limits: documentLimits);
+        var reader = new Utf8YamlReader(s.Text, options, book, count, expandAliases: !share, limits: documentLimits, declaredTagBytes: s.DeclaredTagBytes);
+        if (!paid && s.AliasCount > 0)
+        {
+            reader.PayDocument(s, documentLimits);
+        }
+
         reader.QuietErrors = quiet;
         try
         {
+            // Parsing counted the declared tags under the document's limits; the options may be stricter. Where the
+            // documents share the budget, it is worked out from what the file and the program gave it.
+            YamlLimits limits = YamlLimits.Stricter(documentLimits, options.Limits);
+            SharedUse? use = s.SharedBy(limits);
+            if (s.DeclaredTagBytes > limits.AliasByteBudget(use is null ? s.Length : s.GivenLength))
+            {
+                throw YamlException.Located(YamlErrorCategory.Limit, limits.AliasBudgetMessage("Writing out the tags"), s.Text, s.Node(node).Start).AsAliasBudget();
+            }
+
+            // Documents that share a budget are bound one at a time: each binding may count what the others have left.
+            int document = 0;
+            (long Nodes, long Bytes) start = default;
+            if (use is not null)
+            {
+                document = s.DocumentOf(node);
+                (long nodes, long bytes) = use.Grant(s, limits, document);
+
+                // The reader refuses past the budgets it works out for itself, so its counts start where what is left
+                // of those is what this document may count. The node budget grows with the whole file from the start.
+                start = (limits.AliasNodeBudget(s.NodeCount) - nodes, limits.AliasByteBudget(s.Length) - s.DeclaredTagBytes - bytes);
+                reader.StartFrom(start.Nodes, start.Bytes, s.NodeCount);
+            }
+
             reader.BeginReplay();
             T? value = info.Converter.ReadValue(ref reader, options);
             reader.EndReplay();
+            if (use is not null && !use.TryRaise(s, limits, document, reader.ChargedNodes - start.Nodes, reader.ChargedBytes - start.Bytes))
+            {
+                throw reader.BudgetSpent();
+            }
+
             return value;
         }
         catch (YamlException e) when (reader.Locate(e) || YamlException.Tag(e, options.SourceName))
@@ -202,7 +178,7 @@ internal static class NodeReplay
                 continue;
             }
 
-            int target = n.Aux;
+            int target = n.UnchargedTarget;
             if (target < root || target + s.Node(target).Size > i)
             {
                 return null;
@@ -216,7 +192,7 @@ internal static class NodeReplay
             return null;
         }
 
-        ExpansionSizes sizes = SizesOf(s);
+        AliasReads reads = s.Reads;
         var book = AnchorBook.ForDocument();
         book.Tape = ArrayPool<TapeEvent>.Shared.Rent(Math.Max(16, Math.Min(s.Node(root).Size * 2 + 2, 1 << 16)));
         var closes = new CloseStack();
@@ -233,7 +209,7 @@ internal static class NodeReplay
                 ref readonly CstNode n = ref s.Node(i);
                 if (n.Kind == NodeKind.Alias)
                 {
-                    Emit(book, new TapeEvent { Type = YamlTokenType.Alias, Start = n.Start, End = n.End, Alias = entryOf[n.Aux] });
+                    Emit(book, new TapeEvent { Type = YamlTokenType.Alias, Start = n.Start, End = n.End, ContentStart = i, Alias = entryOf[n.UnchargedTarget] });
                     continue;
                 }
 
@@ -259,10 +235,9 @@ internal static class NodeReplay
                     {
                         TapeStart = book.TapeCount,
                         TapeEnd = book.TapeCount + 1,
-                        Nodes = Math.Min(sizes.Nodes[i], Cap),
-                        Bytes = Math.Min(sizes.Bytes[i], Cap),
                         IsScalar = n.Kind == NodeKind.Scalar,
                     };
+                    (book.Entries[entry].Nodes, book.Entries[entry].Bytes) = reads.CostOf(s, i);
                     entryOf[i] = entry;
                     e.Anchor = entry + 1;
                 }
@@ -315,7 +290,7 @@ internal static class NodeReplay
             {
                 case NodeKind.Alias:
                     {
-                        int target = n.Aux;
+                        int target = n.UnchargedTarget;
                         if (target >= i || target + s.Node(target).Size > i)
                         {
                             throw YamlException.At(YamlErrorCategory.Syntax, "The alias refers to an anchor that is not defined before it.", s.Text, n.Start);
@@ -325,20 +300,19 @@ internal static class NodeReplay
                         targets ??= [];
                         if (!entryOf.TryGetValue(target, out int entry))
                         {
-                            ExpansionSizes sizes = SizesOf(s);
-
                             entry = book.Count++;
                             if (entry == book.Entries.Length)
                             {
                                 Array.Resize(ref book.Entries, Math.Max(4, book.Entries.Length * 2));
                             }
 
-                            book.Entries[entry] = new AnchorEntry { Nodes = Math.Min(sizes.Nodes[target], Cap), Bytes = Math.Min(sizes.Bytes[target], Cap) };
+                            book.Entries[entry] = new AnchorEntry();
+                            (book.Entries[entry].Nodes, book.Entries[entry].Bytes) = s.Reads.CostOf(s, target);
                             entryOf[target] = entry;
                             targets.Add(target);
                         }
 
-                        Emit(book, new TapeEvent { Type = YamlTokenType.Alias, Start = n.Start, End = n.End, Alias = entry });
+                        Emit(book, new TapeEvent { Type = YamlTokenType.Alias, Start = n.Start, End = n.End, ContentStart = i, Alias = entry });
                         break;
                     }
 
@@ -428,107 +402,6 @@ internal static class NodeReplay
         }
 
         book.Tape[book.TapeCount++] = e;
-    }
-
-    // What every node expands to once its aliases are followed: the node count and the byte count the
-    // alias budgets use. Aliases point backwards, so one forward pass that closes subtrees as it goes has
-    // the answer for a target by the time an alias to it comes up.
-    private static void ComputeSizes(DocState s, out long[] nodes, out long[] bytes)
-    {
-        t_sizePasses++;
-        int count = s.NodeCount;
-        nodes = ArrayPool<long>.Shared.Rent(Math.Max(count, 1));
-        bytes = ArrayPool<long>.Shared.Rent(Math.Max(count, 1));
-        Array.Clear(nodes, 0, count);
-        Array.Clear(bytes, 0, count);
-        var open = new CloseStack();
-        long[] accN = ArrayPool<long>.Shared.Rent(16);
-        long[] accB = ArrayPool<long>.Shared.Rent(16);
-        try
-        {
-            for (int i = 0; i < count; i++)
-            {
-                while (open.Count > 0 && open.EndOf(open.Count - 1) <= i)
-                {
-                    Close(ref open, nodes, bytes, accN, accB);
-                }
-
-                ref readonly CstNode n = ref s.Node(i);
-                if (n.Kind is NodeKind.Mapping or NodeKind.Sequence)
-                {
-                    if (open.Count == accN.Length)
-                    {
-                        Grow(ref accN);
-                        Grow(ref accB);
-                    }
-
-                    accN[open.Count] = 1;
-                    accB[open.Count] = 1;
-                    open.Push(i, i + n.Size);
-                    continue;
-                }
-
-                long ln;
-                long lb;
-                if (n.Kind == NodeKind.Alias)
-                {
-                    int t = n.Aux;
-                    if (t >= i || t + s.Node(t).Size > i)
-                    {
-                        throw YamlException.At(YamlErrorCategory.Syntax, "The alias refers to an anchor that is not defined before it.", s.Text, n.Start);
-                    }
-
-                    ln = nodes[t];
-                    lb = bytes[t];
-                }
-                else
-                {
-                    ContentOf(s, in n, out int cs, out int ce);
-                    ln = 1;
-                    lb = (ce - cs) + 1L;
-                }
-
-                nodes[i] = ln;
-                bytes[i] = lb;
-                if (open.Count > 0)
-                {
-                    accN[open.Count - 1] = Math.Min(accN[open.Count - 1] + ln, Cap);
-                    accB[open.Count - 1] = Math.Min(accB[open.Count - 1] + lb, Cap);
-                }
-            }
-
-            while (open.Count > 0)
-            {
-                Close(ref open, nodes, bytes, accN, accB);
-            }
-        }
-        finally
-        {
-            open.Dispose();
-            ArrayPool<long>.Shared.Return(accN);
-            ArrayPool<long>.Shared.Return(accB);
-        }
-    }
-
-    private static void Close(ref CloseStack open, long[] nodes, long[] bytes, long[] accN, long[] accB)
-    {
-        int level = open.Count - 1;
-        int node = open.Pop();
-        nodes[node] = accN[level];
-        bytes[node] = accB[level];
-        if (level > 0)
-        {
-            accN[level - 1] = Math.Min(accN[level - 1] + accN[level], Cap);
-            accB[level - 1] = Math.Min(accB[level - 1] + accB[level], Cap);
-        }
-    }
-
-    private static void Grow(ref long[] array)
-    {
-        long[] bigger = ArrayPool<long>.Shared.Rent(array.Length * 2);
-        Array.Copy(array, bigger, array.Length);
-        ArrayPool<long>.Shared.Return(array);
-        array = bigger;
     }
 
     // Open collections as pairs of (node, index after its subtree), on a pooled array.

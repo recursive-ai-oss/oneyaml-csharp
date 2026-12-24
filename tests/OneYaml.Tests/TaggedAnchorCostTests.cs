@@ -24,6 +24,12 @@ public class TaggedAnchorCostTests
     // Far above what the records need, far below one prefix-sized string per node (2,000 x 200 KB).
     private const long Budget = 10_000_000;
 
+    // These inputs write out far more tag text than the alias byte budget allows, so it is turned off: what is
+    // measured here is that the text is not built per node.
+    private static readonly YamlLimits NoByteBudget = YamlLimits.Default with { AliasByteFloor = long.MaxValue };
+
+    private static readonly YamlSerializerOptions Options = new() { Limits = NoByteBudget };
+
     private static string Input(bool alternating)
     {
         var sb = new StringBuilder();
@@ -61,7 +67,7 @@ public class TaggedAnchorCostTests
     {
         string yaml = Input(alternating);
 
-        long bytes = Allocated(() => Assert.Equal(Items, YamlSerializer.Deserialize<TagBox>(yaml)!.All.Count));
+        long bytes = Allocated(() => Assert.Equal(Items, YamlSerializer.Deserialize<TagBox>(yaml, Options)!.All.Count));
 
         Assert.True(bytes < Budget, $"allocated {bytes:N0} bytes");
     }
@@ -70,7 +76,7 @@ public class TaggedAnchorCostTests
     public void A_typed_load_by_the_generator_does_not_keep_a_tag_string_per_node(bool alternating)
     {
         string yaml = Input(alternating);
-        var info = (YamlTypeInfo<TagBox>)new TagBoxContext().GetTypeInfo(typeof(TagBox))!;
+        var info = (YamlTypeInfo<TagBox>)new TagBoxContext(new YamlSerializerOptions { Limits = NoByteBudget }).GetTypeInfo(typeof(TagBox))!;
 
         long bytes = Allocated(() => Assert.Equal(Items, YamlSerializer.Deserialize(yaml, info)!.All.Count));
 
@@ -82,7 +88,7 @@ public class TaggedAnchorCostTests
     {
         string yaml = Input(alternating);
 
-        long bytes = Allocated(() => Assert.NotNull(YamlSerializer.Deserialize<Dictionary<string, object?>>(yaml)));
+        long bytes = Allocated(() => Assert.NotNull(YamlSerializer.Deserialize<Dictionary<string, object?>>(yaml, Options)));
 
         Assert.True(bytes < Budget, $"allocated {bytes:N0} bytes");
     }
@@ -91,7 +97,7 @@ public class TaggedAnchorCostTests
     public void Binding_a_document_does_not_keep_a_tag_string_per_node(bool alternating)
     {
         string yaml = Input(alternating);
-        YamlDocument doc = YamlDocument.Parse(yaml);
+        YamlDocument doc = YamlDocument.Parse(yaml, new YamlDocumentOptions { Limits = NoByteBudget });
 
         long bytes = Allocated(() => Assert.Equal(Items, doc.Root.Deserialize<TagBox>()!.All.Count));
 

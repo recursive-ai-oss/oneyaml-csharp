@@ -374,9 +374,15 @@ internal static class PointerOps
     /// <returns>The node reached (an alias is not followed at the end).</returns>
     public static int Walk(DocState s, YamlLimits limits, int document, in Pointer p, int take, out bool viaAlias)
     {
+        var budget = new AliasBudget(s, limits);
+        return Walk(s, ref budget, document, p, take, out viaAlias);
+    }
+
+    /// <summary>The same, paying for the aliases on the way from a budget that the caller keeps.</summary>
+    public static int Walk(DocState s, ref AliasBudget budget, int document, in Pointer p, int take, out bool viaAlias)
+    {
         viaAlias = false;
         int cur = s.Doc(document).Root;
-        var budget = new AliasBudget(s, limits);
         for (int i = 0; i < take; i++)
         {
             cur = Descend(s, ref budget, cur, ref viaAlias, p, i);
@@ -400,9 +406,9 @@ internal static class PointerOps
     {
         if (s.NodeS(node).Kind == NodeKind.Alias)
         {
-            int target = s.NodeH(node).Aux;
-            budget.Charge(s, node, target);
-            node = target;
+            // An alias inside one already followed was paid for with it.
+            var inside = AliasBudget.Copying(default!);
+            node = viaAlias ? s.Follow(node, ref inside) : s.Follow(node, ref budget);
             viaAlias = true;
         }
 
@@ -768,17 +774,26 @@ internal static class PointerOps
     /// <returns>The node, or -1 when the pointer names nothing.</returns>
     public static int Find(DocState s, YamlLimits limits, int document, in Pointer p, out int failedAt, out int failedIn)
     {
+        var budget = AliasBudget.Reading(limits);
+        return Find(s, ref budget, document, p, out failedAt, out failedIn, out _);
+    }
+
+    /// <summary>The same, paying for the aliases on the way from a budget that the caller keeps.</summary>
+    public static int Find(DocState s, ref AliasBudget budget, int document, in Pointer p, out int failedAt, out int failedIn, out int through)
+    {
         failedAt = -1;
         failedIn = -1;
         CheckDocument(s, document);
         int cur = s.Doc(document).Root;
-        var budget = new AliasBudget(s, limits);
+        through = -1;
         for (int i = 0; i < p.Count; i++)
         {
             if (s.NodeS(cur).Kind == NodeKind.Alias)
             {
-                budget.Charge(s, cur, s.NodeH(cur).Aux);
-                cur = s.NodeH(cur).Aux;
+                var inside = AliasBudget.Copying(default!);
+                int next = through >= 0 ? s.Follow(cur, ref inside) : s.Follow(cur, ref budget);
+                through = through >= 0 ? through : cur;
+                cur = next;
             }
 
             failedAt = i;
@@ -799,8 +814,10 @@ internal static class PointerOps
 
         if (s.NodeS(cur).Kind == NodeKind.Alias)
         {
-            budget.Charge(s, cur, s.NodeH(cur).Aux);
-            cur = s.NodeH(cur).Aux;
+            var inside = AliasBudget.Copying(default!);
+            int next = through >= 0 ? s.Follow(cur, ref inside) : s.Follow(cur, ref budget);
+            through = through >= 0 ? through : cur;
+            cur = next;
         }
 
         return cur;

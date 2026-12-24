@@ -709,8 +709,8 @@ internal sealed class MapCache
     /// </summary>
     public int[]? Behind;
 
-    /// <summary>The expansion sizes of a read through aliases, returned to the pool with the state.</summary>
-    public NodeReplay.ExpansionSizes? Expansion;
+    /// <summary>What reads through aliases have cost.</summary>
+    public AliasReads? Reads;
 
     public int BuiltCount
     {
@@ -1012,7 +1012,6 @@ internal sealed class MapCache
         _tables = null;
         ReturnBehind();
         _layouts = 0;
-        Expansion?.Release();
-        Expansion = null;
+        Reads = null;
     }
 }

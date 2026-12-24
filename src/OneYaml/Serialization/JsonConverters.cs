@@ -42,7 +42,7 @@ internal static class JsonTrees
 
     // From the value of an untyped load (numbers as JsonNumber) to a node, or null for a YAML null. A single value and
     // a small tree are built directly: going through JSON text and a parse costs several times the memory for them.
-    public static JsonNode? ToNode(object? tree, in Utf8YamlReader reader)
+    public static JsonNode? ToNode(object? tree, ref Utf8YamlReader reader)
     {
         if (tree is not (Dictionary<string, object?> or List<object?>))
         {
@@ -53,7 +53,7 @@ internal static class JsonTrees
         // far less than building each one, while the writer and the buffer cost a fixed amount a small tree should not pay.
         if (!IsSmall(tree))
         {
-            ArrayBufferWriter<byte> json = ToJson(tree, in reader);
+            ArrayBufferWriter<byte> json = ToJson(tree, ref reader);
             return JsonNode.Parse(json.WrittenSpan, documentOptions: s_documentOptions);
         }
 
@@ -204,20 +204,20 @@ internal static class JsonTrees
     // System.Text.Json parsed (GetValue<int>, GetValue<double> and GetValue<decimal> all work), and 1.0, -0 and 1e400 print as written.
     private static JsonNode? Number(string text) => JsonNode.Parse(text);
 
-    public static JsonElement ToElement(object? tree, in Utf8YamlReader reader)
+    public static JsonElement ToElement(object? tree, ref Utf8YamlReader reader)
     {
-        ArrayBufferWriter<byte> json = ToJson(tree, in reader);
+        ArrayBufferWriter<byte> json = ToJson(tree, ref reader);
         using JsonDocument document = JsonDocument.Parse(json.WrittenMemory, s_documentOptions);
         return document.RootElement.Clone();
     }
 
-    private static ArrayBufferWriter<byte> ToJson(object? tree, in Utf8YamlReader reader)
+    private static ArrayBufferWriter<byte> ToJson(object? tree, ref Utf8YamlReader reader)
     {
         var buffer = new ArrayBufferWriter<byte>();
         using var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions { SkipValidation = false, MaxDepth = MaxJsonDepth + 1 });
         if (tree is not (Dictionary<string, object?> or List<object?>))
         {
-            WriteLeaf(writer, tree, in reader);
+            WriteLeaf(writer, tree, ref reader);
             writer.Flush();
             return buffer;
         }
@@ -237,6 +237,7 @@ internal static class JsonTrees
                     continue;
                 }
 
+                ChargeEscapes(top.Map.Current.Key, ref reader);
                 writer.WritePropertyName(top.Map.Current.Key);
                 child = top.Map.Current.Value;
             }
@@ -260,12 +261,43 @@ internal static class JsonTrees
             }
             else
             {
-                WriteLeaf(writer, child, in reader);
+                WriteLeaf(writer, child, ref reader);
             }
         }
 
         writer.Flush();
         return buffer;
+    }
+
+    // JSON text can be longer than the value it was read from: the writer spends six bytes on '<' and on most characters
+    // outside ASCII. Where aliases repeat values that growth is repeated too, so it counts against the alias budget
+    // before the string is written. A document without aliases grows with its own size only, and is not counted.
+    private static void ChargeEscapes(string text, ref Utf8YamlReader reader)
+    {
+        if (!reader.FollowedAnAlias)
+        {
+            return;
+        }
+
+        long extra = 0;
+        foreach (char c in text)
+        {
+            // What the writer's default encoder gives, less the bytes the character takes in YAML.
+            extra += c switch
+            {
+                '\n' or '\r' or '\t' or '\b' or '\f' or '\\' => 1,
+                '"' or '<' or '>' or '&' or '\'' or '+' or '`' or < ' ' or '\u007f' => 5,
+                < '\u0080' => 0,
+                < '\u0800' => 4,
+                _ when char.IsSurrogate(c) => 4,
+                _ => 3,
+            };
+        }
+
+        if (extra > 0)
+        {
+            reader.ChargeWritten(extra);
+        }
     }
 
     private static void Push(List<BuildFrame> stack, Utf8JsonWriter writer, object? tree, in Utf8YamlReader reader)
@@ -287,7 +319,7 @@ internal static class JsonTrees
         }
     }
 
-    private static void WriteLeaf(Utf8JsonWriter writer, object? value, in Utf8YamlReader reader)
+    private static void WriteLeaf(Utf8JsonWriter writer, object? value, ref Utf8YamlReader reader)
     {
         switch (value)
         {
@@ -295,6 +327,7 @@ internal static class JsonTrees
                 writer.WriteNullValue();
                 return;
             case string s:
+                ChargeEscapes(s, ref reader);
                 writer.WriteStringValue(s);
                 return;
             case bool b:
@@ -687,7 +720,7 @@ internal sealed class JsonElementConverter : YamlConverter<JsonElement>
     public override bool HandleNull => true;
 
     public override JsonElement Read(ref Utf8YamlReader reader, Type typeToConvert, YamlSerializerOptions options) =>
-        JsonTrees.ToElement(GenericLoader.Load(ref reader, numberText: true), in reader);
+        JsonTrees.ToElement(GenericLoader.Load(ref reader, numberText: true), ref reader);
 
     public override void Write(Utf8YamlEmitter writer, JsonElement value, YamlSerializerOptions options) =>
         JsonTrees.WriteElement(writer, value);
@@ -700,7 +733,7 @@ internal sealed class JsonNodeConverter<T> : YamlConverter<T>
 
     public override T? Read(ref Utf8YamlReader reader, Type typeToConvert, YamlSerializerOptions options)
     {
-        JsonNode? node = JsonTrees.ToNode(GenericLoader.Load(ref reader, numberText: true), in reader);
+        JsonNode? node = JsonTrees.ToNode(GenericLoader.Load(ref reader, numberText: true), ref reader);
         if (node is null || node is T)
         {
             return (T?)node;

@@ -5,6 +5,10 @@ namespace OneYaml;
 /// Resource limits for reading YAML. Exceeding one throws a <see cref="YamlException"/> with
 /// category <see cref="YamlErrorCategory.Limit"/>.
 /// </summary>
+/// <remarks>
+/// The alias budget is per document. Under <see cref="Untrusted"/>, and under settings copied from it with
+/// <c>with</c>, all documents of one file or stream share it.
+/// </remarks>
 public sealed record YamlLimits
 {
     /// <summary>The limits used when none are given. Generous enough for real-world files.</summary>
@@ -40,6 +44,7 @@ public sealed record YamlLimits
         AliasByteFactor = 2,
         AliasByteFloor = 8L * 1024 * 1024,
         MaxIntegerDigits = 4_300,
+        SharesAliasBudget = true,
     };
 
     /// <summary>No configurable limits at all. Only for input that is fully trusted.</summary>
@@ -59,6 +64,9 @@ public sealed record YamlLimits
         AliasByteFloor = long.MaxValue,
         MaxIntegerDigits = int.MaxValue,
     };
+
+    // Whether the documents of one file or stream share one alias budget. Set on Untrusted and kept by copies of it.
+    internal bool SharesAliasBudget { get; init; }
 
     /// <summary>The deepest nesting of collections allowed.</summary>
     public int MaxDepth { get; init; } = 1_000;
@@ -86,7 +94,7 @@ public sealed record YamlLimits
     public int MaxIntegerDigits { get; init; } = 4_300;
 
     /// <summary>
-    /// Alias expansion budget in nodes: this many times the document's own node count, but at least
+    /// Alias expansion budget in nodes: this many times the document's own node count (the stream's so far, where its documents share the budget), but at least
     /// <see cref="AliasNodeFloor"/>. Applied by the code that follows aliases.
     /// </summary>
     public long AliasNodeFactor { get; init; } = 10;
@@ -96,7 +104,9 @@ public sealed record YamlLimits
 
     /// <summary>
     /// Alias expansion budget in bytes: this many times the input size, but at least
-    /// <see cref="AliasByteFloor"/>. Applied by the code that follows aliases.
+    /// <see cref="AliasByteFloor"/>. Tags that use a handle declared by <c>%TAG</c> count against it too, at their
+    /// written-out length. So do copies and the indentation that a patch or edit writes, and what JSON escaping adds to
+    /// values that aliases repeat.
     /// </summary>
     public long AliasByteFactor { get; init; } = 10;
 
@@ -116,8 +126,10 @@ public sealed record YamlLimits
     // The one wording for a refused alias expansion, whoever noticed it: what was refused, and the settings that set the budget.
     // The place that raises the error also marks it (see YamlException.AsAliasBudget), so callers can tell it from the
     // depth and size limits without reading the wording.
-    internal string AliasBudgetMessage(string what)
-        => $"{what} exceeds the budget set by YamlLimits (AliasNodeFactor {AliasNodeFactor}, AliasNodeFloor {AliasNodeFloor}, AliasByteFactor {AliasByteFactor}, AliasByteFloor {AliasByteFloor}).";
+    // perCall marks the budget of one edit, patch or write, which no other document draws on.
+    internal string AliasBudgetMessage(string what, bool perCall = false)
+        => $"{what} exceeds the budget set by YamlLimits (AliasNodeFactor {AliasNodeFactor}, AliasNodeFloor {AliasNodeFloor}, AliasByteFactor {AliasByteFactor}, AliasByteFloor {AliasByteFloor})."
+            + (SharesAliasBudget && !perCall ? " All documents of a file share this budget; to read more, raise AliasNodeFloor or AliasByteFloor." : "");
 
     // Each limit at the lower of the two: what a reader that must honour both has to use.
     internal static YamlLimits Stricter(YamlLimits a, YamlLimits b) =>
@@ -132,6 +144,7 @@ public sealed record YamlLimits
             AliasNodeFloor = Math.Min(a.AliasNodeFloor, b.AliasNodeFloor),
             AliasByteFactor = Math.Min(a.AliasByteFactor, b.AliasByteFactor),
             AliasByteFloor = Math.Min(a.AliasByteFloor, b.AliasByteFloor),
+            SharesAliasBudget = a.SharesAliasBudget || b.SharesAliasBudget,
         };
 
     private static long Budget(long own, long factor, long floor)

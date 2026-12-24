@@ -212,7 +212,7 @@ public class Parser : IParser, IDisposable
         Mark end = _source.MarkAt(n.End);
         if (n.Kind == NodeKind.Alias)
         {
-            return new AnchorAlias(AnchorName.AsWritten(System.Text.Encoding.UTF8.GetString(s.AnchorName(n.Aux))), start, end);
+            return new AnchorAlias(AnchorName.AsWritten(System.Text.Encoding.UTF8.GetString(s.AnchorName(n.UnchargedTarget))), start, end);
         }
 
         AnchorName anchor = AnchorName.AsWritten(s.AnchorName(node).IsEmpty ? null : System.Text.Encoding.UTF8.GetString(s.AnchorName(node)));

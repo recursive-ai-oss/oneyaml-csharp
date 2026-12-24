@@ -152,10 +152,22 @@ internal sealed partial class DocState
         };
     }
 
-    /// <summary>Follows an alias to the node it names. Other nodes are returned as they are.</summary>
-    /// <param name="node">Any node.</param>
-    /// <returns>The node to read.</returns>
-    public int Resolve(int node) => _nodes[node].Kind == NodeKind.Alias ? _nodes[node].Aux : node;
+    /// <summary>
+    /// The one way from an alias to its target: charges the budget and gives the node. Any other node is returned as it is.
+    /// </summary>
+    /// <param name="node">The node.</param>
+    /// <param name="budget">What following it counts against.</param>
+    public int Follow(int node, ref AliasBudget budget)
+    {
+        if (_nodes[node].Kind != NodeKind.Alias)
+        {
+            return node;
+        }
+
+        int target = _nodes[node].UnchargedTarget;
+        budget.Charge(this, node, target);
+        return target;
+    }
 
     // ---- Tree navigation ----
 

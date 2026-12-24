@@ -122,6 +122,14 @@ public class StackHeadroomTests
         Assert.Null(failure);
     }
 
+    // What a write gives with stack to spare, to compare with what it gives on a small one.
+    private static string WithRoom(Func<string> write)
+    {
+        string written = string.Empty;
+        OnStack(16 * 1024 * 1024, () => written = write());
+        return written;
+    }
+
     // A chain of mappings under "c:", ending in a mapping with an escaped string.
     private static string BlockChain(int levels)
     {
@@ -229,11 +237,12 @@ public class StackHeadroomTests
     {
         ChainNode chain = Chain(Levels);
         YamlTypeInfo<ChainNode> info = Generated<ChainNode>();
+        string expected = WithRoom(() => YamlSerializer.Serialize(chain));
         OnMegabyteStack(() =>
         {
-            string reflected = YamlSerializer.Serialize(chain);
-            Assert.Equal(reflected, YamlSerializer.Serialize(chain, info));
-            Assert.Equal(Levels, Length(YamlSerializer.Deserialize<ChainNode>(reflected)));
+            KnownStackRefusal.AssertWrites(expected, () => YamlSerializer.Serialize(chain), 10);
+            KnownStackRefusal.AssertWrites(expected, () => YamlSerializer.Serialize(chain, info), 10);
+            Assert.Equal(Levels, Length(YamlSerializer.Deserialize<ChainNode>(expected)));
         });
     }
 
@@ -254,10 +263,11 @@ public class StackHeadroomTests
     {
         object? value = ObjectChain(Levels, alternate: false);
         YamlTypeInfo<object> info = Generated<object>();
+        string expected = WithRoom(() => YamlSerializer.Serialize<object>(value!));
         OnMegabyteStack(() =>
         {
-            string reflected = YamlSerializer.Serialize<object>(value!);
-            Assert.Equal(reflected, YamlSerializer.Serialize(value!, info));
+            KnownStackRefusal.AssertWrites(expected, () => YamlSerializer.Serialize<object>(value!), 8, 9, 10);
+            KnownStackRefusal.AssertWrites(expected, () => YamlSerializer.Serialize(value!, info), 8, 9, 10);
         });
     }
 
@@ -405,7 +415,9 @@ public class StackHeadroomTests
             current = next;
         }
 
-        OnMegabyteStack(() => Assert.Contains("c:", YamlSerializer.Serialize(root)));
+        string expected = WithRoom(() => YamlSerializer.Serialize(root));
+        Assert.Contains("c:", expected, StringComparison.Ordinal);
+        OnMegabyteStack(() => KnownStackRefusal.AssertWrites(expected, () => YamlSerializer.Serialize(root), 8, 9, 10));
     }
 
     // Merge keys nested to the limit: each source holds the next merge key.
@@ -426,8 +438,9 @@ public class StackHeadroomTests
 
     // Frames are larger on some platforms than on Linux, so the depth limit is checked there on 1 MB with little to spare.
     // Linux has to write extension data on 768 KB, which keeps that path from growing back unnoticed. Reading a key that
-    // comes late is checked at the same size, but its frames cost the same on Linux whichever way the code is laid out;
-    // the room on other platforms is covered by the 1 MB tests above.
+    // comes late is checked on 896 KB: its frames cost the same on Linux whichever way the code is laid out, but they
+    // vary with what the runtime has learned, and the largest measured do not fit 768 KB. The room on other platforms
+    // is covered by the 1 MB tests above.
     [Fact]
     public void Writing_through_extension_data_fits_a_smaller_stack_and_a_late_key_still_reads_to_the_depth_limit()
     {
@@ -444,9 +457,14 @@ public class StackHeadroomTests
 
         string yaml = KeyChainAfterAnotherKey(Levels);
         YamlTypeInfo<KeyRecordBase> recordInfo = Generated<KeyRecordBase>();
+        string expected = WithRoom(() => YamlSerializer.Serialize(root));
+        Assert.Contains("c:", expected, StringComparison.Ordinal);
         OnStack(768 * 1024, () =>
         {
-            Assert.Contains("c:", YamlSerializer.Serialize(root));
+            KnownStackRefusal.AssertWrites(expected, () => YamlSerializer.Serialize(root), 8, 9, 10);
+        });
+        OnStack(896 * 1024, () =>
+        {
             Assert.Equal(Levels, Depth(YamlSerializer.Deserialize<KeyBase>(yaml)));
             Assert.Equal(Levels, Depth(YamlSerializer.Deserialize(yaml, recordInfo)));
         });

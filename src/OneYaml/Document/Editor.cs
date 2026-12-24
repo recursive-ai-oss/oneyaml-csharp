@@ -48,9 +48,9 @@ internal static partial class Editor
         for (int a = 0; a < s.NodeCount; a++)
         {
             ref readonly CstNode n = ref s.NodeH(a);
-            if (n.Kind == NodeKind.Alias && n.Aux >= first && n.Aux < end && n.Aux != except && (a < first || a >= end))
+            if (n.Kind == NodeKind.Alias && n.UnchargedTarget >= first && n.UnchargedTarget < end && n.UnchargedTarget != except && (a < first || a >= end))
             {
-                throw Fail(YamlErrorCategory.RefusedAlias, "The edit would remove an anchor that aliases still refer to.", s, n.Aux);
+                throw Fail(YamlErrorCategory.RefusedAlias, "The edit would remove an anchor that aliases still refer to.", s, n.UnchargedTarget);
             }
         }
     }
@@ -144,6 +144,7 @@ internal static partial class Editor
     /// <returns>The next state, or <paramref name="s"/> itself when nothing needs to change.</returns>
     public static DocState Replace(DocState s, YamlLimits limits, int node, ValueTree v)
     {
+        using var budget = EditBudget.Enter(s, limits);
         EditTrace? trace = s.Trace;
         if (trace is null)
         {

@@ -54,6 +54,8 @@ internal sealed class ByteBuffer : IBufferWriter<byte>, IDisposable
             return;
         }
 
+        // Inside an edit this counts against the budget before the space is made.
+        EditBudget.Indentation(n);
         Ensure(n);
         _array.AsSpan(_count, n).Fill((byte)' ');
         _count += n;
@@ -106,6 +108,60 @@ internal sealed class ByteBuffer : IBufferWriter<byte>, IDisposable
 }
 
 /// <summary>
+/// The budget of the edit or patch that is running on this thread. What it copies is counted against it, and so is the
+/// indentation it writes: a value written at a deeper place grows by the depth on every line.
+/// </summary>
+internal static class EditBudget
+{
+    [ThreadStatic]
+    private static bool t_active;
+
+    /// <summary>The running edit's budget; a patch keeps one for all its operations.</summary>
+    [ThreadStatic]
+    public static AliasBudget Current;
+
+    /// <summary>Starts the budget of an edit. Inside another edit this changes nothing, so a patch keeps its own.</summary>
+    public static Scope Enter(DocState state, YamlLimits limits, int document = -1)
+    {
+        if (t_active)
+        {
+            return default;
+        }
+
+        Current = new AliasBudget(state, limits, document);
+        t_active = true;
+        return new Scope(true, document < 0 ? null : state.SharedBy(limits), document, Current.Left);
+    }
+
+    /// <summary>Counts indentation that is about to be written. Outside an edit there is nothing to count against.</summary>
+    public static void Indentation(long bytes)
+    {
+        if (t_active)
+        {
+            Current.ChargeIndentation(bytes);
+        }
+    }
+
+    public readonly struct Scope(bool started, SharedUse? use, int document, (long Nodes, long Bytes) granted) : IDisposable
+    {
+        /// <summary>Records what the finished edit counted, where the documents share the budget.</summary>
+        public void Done()
+        {
+            use?.Raise(document, granted.Nodes - Current.Left.Nodes, granted.Bytes - Current.Left.Bytes);
+        }
+
+        public void Dispose()
+        {
+            if (started)
+            {
+                t_active = false;
+                Current = default;
+            }
+        }
+    }
+}
+
+/// <summary>
 /// Charges the alias nodes and bytes a read expands against the limits. A read that follows an
 /// alias adds the size of what the alias stands for; the budget is per operation.
 /// </summary>
@@ -113,13 +169,52 @@ internal struct AliasBudget
 {
     private long _nodes;
     private long _bytes;
+    private readonly bool _shared;
+
+    /// <summary>What is left, in nodes and bytes.</summary>
+    public readonly (long Nodes, long Bytes) Left => (_nodes, _bytes);
     private readonly YamlLimits _limits;
 
-    public AliasBudget(DocState state, YamlLimits limits)
+    private enum Mode : byte
+    {
+        // One operation's own count: every alias it follows costs again.
+        Operation,
+
+        // Reading a document: the count is the document's, and an alias costs once.
+        Reading,
+
+        // A copy, which counts every node as it writes it, so following an alias adds nothing.
+        Copying,
+    }
+
+    private readonly Mode _mode;
+
+    private AliasBudget(YamlLimits limits, Mode mode)
+    {
+        _limits = limits;
+        _mode = mode;
+    }
+
+    /// <summary>The budget of a read: what it follows is charged to the document, once for each alias.</summary>
+    public static AliasBudget Reading(YamlLimits limits) => new(limits, Mode.Reading);
+
+    /// <summary>For a copy that charges each node with <see cref="ChargeCopied"/> as it goes.</summary>
+    public static AliasBudget Copying(YamlLimits limits) => new(limits, Mode.Copying);
+
+    /// <summary>The budget of one edit, patch or copy.</summary>
+    /// <param name="state">The document.</param>
+    /// <param name="limits">The limits.</param>
+    /// <param name="document">The document it works on, when its count belongs to a budget the documents share; -1 otherwise.</param>
+    public AliasBudget(DocState state, YamlLimits limits, int document = -1)
     {
         _limits = limits;
         _nodes = limits.AliasNodeBudget(state.NodeCount);
-        _bytes = limits.AliasByteBudget(state.Length);
+        _bytes = limits.AliasByteBudget(state.Length) - state.DeclaredTagBytes;
+        if (document >= 0 && state.SharedBy(limits) is { } use)
+        {
+            (_nodes, _bytes) = use.Grant(state, limits, document);
+            _shared = true;
+        }
     }
 
     /// <summary>
@@ -128,78 +223,68 @@ internal struct AliasBudget
     /// expand through aliases, are bounded by the same budget.
     /// </summary>
     /// <param name="state">The document.</param>
-    /// <param name="node">The node being copied (for the error position).</param>
-    /// <param name="bytes">The bytes of its text.</param>
+    /// <param name="node">The node being copied.</param>
     /// <param name="viaAlias">Whether the node is reached through an alias, which changes the wording of the refusal.</param>
-    public void ChargeCopied(DocState state, int node, long bytes, bool viaAlias)
+    public void ChargeCopied(DocState state, int node, bool viaAlias)
     {
         _nodes--;
-        _bytes -= Math.Max(bytes, 1);
+        _bytes -= state.NodeCost(node);
         if (_nodes < 0 || _bytes < 0)
         {
             YamlException error = YamlException.Located(
                 YamlErrorCategory.Limit,
-                viaAlias ? _limits.AliasBudgetMessage("Expanding the aliases") : "The patch copies more than the configured limit." + Named(),
+                viaAlias ? _limits.AliasBudgetMessage("Expanding the aliases", perCall: !_shared) : "The patch copies more than the configured limit." + Named(),
                 state.Text,
                 state.NodeH(node).Start);
             throw viaAlias ? error.AsAliasBudget() : error;
         }
     }
 
-    /// <summary>
-    /// Charges a read for work that grows with what an alias stands for. Reading a short scalar through an
-    /// alias costs about what reading it directly does, so it is free; longer text and walks over
-    /// collections are charged, which bounds a walk that expands an alias bomb without limiting how
-    /// often a program may read small values.
-    /// </summary>
-    /// <param name="state">The document.</param>
-    /// <param name="node">The node read (for the error position).</param>
-    /// <param name="nodes">The nodes the read visits.</param>
-    /// <param name="bytes">The bytes of text the read produces.</param>
-    public void ChargeRead(DocState state, int node, long nodes, long bytes)
-    {
-        _nodes -= nodes;
-        _bytes -= bytes;
-        if (_nodes < 0 || _bytes < 0)
-        {
-            throw YamlException.Located(YamlErrorCategory.Limit, _limits.AliasBudgetMessage("Expanding the aliases"), state.Text, state.NodeH(node).Start).AsAliasBudget();
-        }
-    }
-
     // Says which settings the budget comes from, the way the serializer's own limit errors do.
     private readonly string Named() =>
-        $" YamlLimits: AliasNodeFactor {_limits.AliasNodeFactor}, AliasNodeFloor {_limits.AliasNodeFloor}, AliasByteFactor {_limits.AliasByteFactor}, AliasByteFloor {_limits.AliasByteFloor}.";
+        $" YamlLimits: AliasNodeFactor {_limits.AliasNodeFactor}, AliasNodeFloor {_limits.AliasNodeFloor}, AliasByteFactor {_limits.AliasByteFactor}, AliasByteFloor {_limits.AliasByteFloor}."
+        + (_shared ? " All documents of a file share this budget; to read more, raise AliasNodeFloor or AliasByteFloor." : "");
 
-    /// <summary>
-    /// Charges for using an alias whose target a caller shares instead of copying: what the target stands for
-    /// once its own aliases are followed, so that sharing does not hide an expansion from the budget.
-    /// </summary>
-    /// <param name="state">The document.</param>
-    /// <param name="alias">The alias node (for the error position).</param>
-    /// <param name="target">The node it refers to.</param>
-    public void ChargeShared(DocState state, int alias, int target)
+    /// <summary>Charges for indentation that an edit is about to write.</summary>
+    /// <param name="bytes">The number of spaces.</param>
+    public void ChargeIndentation(long bytes)
     {
-        NodeReplay.ExpansionSizes sizes = NodeReplay.SizesOf(state);
-        _nodes -= sizes.Nodes[target];
-        _bytes -= Math.Max(sizes.Bytes[target], 1);
-        if (_nodes < 0 || _bytes < 0)
+        _bytes -= bytes;
+        if (_bytes < 0)
         {
-            throw YamlException.Located(YamlErrorCategory.Limit, _limits.AliasBudgetMessage("Expanding the aliases"), state.Text, state.NodeH(alias).Start).AsAliasBudget();
+            throw new YamlException(_limits.AliasBudgetMessage("Indenting the written values", perCall: !_shared), YamlErrorCategory.Limit, 0, 0, -1).AsAliasBudget();
         }
     }
 
-    /// <summary>Charges for following an alias to <paramref name="target"/>.</summary>
+    /// <summary>
+    /// Charges for following an alias: the full cost of its target, the target's own tag and anchor included, with the
+    /// aliases inside it written out. Only <see cref="DocState.Follow"/> calls this.
+    /// </summary>
     /// <param name="state">The document.</param>
-    /// <param name="alias">The alias node (for the error position).</param>
+    /// <param name="alias">The alias node.</param>
     /// <param name="target">The node it refers to.</param>
     public void Charge(DocState state, int alias, int target)
     {
-        ref readonly CstNode t = ref state.NodeH(target);
-        _nodes -= t.Size;
-        _bytes -= Math.Max(t.End - t.Start, 1);
-        if (_nodes < 0 || _bytes < 0)
+        if (_mode == Mode.Reading)
         {
-            throw YamlException.Located(YamlErrorCategory.Limit, _limits.AliasBudgetMessage("Expanding the aliases"), state.Text, state.NodeH(alias).Start).AsAliasBudget();
+            state.Reads.Pay(state, alias, target, _limits);
+            return;
         }
+
+        if (_mode == Mode.Copying)
+        {
+            return;
+        }
+
+        (long nodes, long bytes) = state.Reads.CostOf(state, target);
+
+        // Compared before it is taken off, so a caller that carries on after a refusal cannot wrap the count around.
+        if (nodes > _nodes || bytes > _bytes)
+        {
+            throw YamlException.Located(YamlErrorCategory.Limit, _limits.AliasBudgetMessage("Expanding the aliases", perCall: !_shared), state.Text, state.NodeH(alias).Start).AsAliasBudget();
+        }
+
+        _nodes -= nodes;
+        _bytes -= bytes;
     }
 }

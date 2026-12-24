@@ -258,6 +258,7 @@ internal static partial class Editor
     /// <returns>The next state.</returns>
     public static DocState AddMember(DocState s, YamlLimits limits, int map, byte[] key, ValueTree v)
     {
+        using var budget = EditBudget.Enter(s, limits);
         EditTrace? trace = s.Trace;
         if (trace is null)
         {
@@ -309,6 +310,7 @@ internal static partial class Editor
     /// <returns>The next state.</returns>
     public static DocState InsertItem(DocState s, YamlLimits limits, int seq, int index, ValueTree v)
     {
+        using var budget = EditBudget.Enter(s, limits);
         EditTrace? trace = s.Trace;
         if (trace is null)
         {

@@ -67,7 +67,20 @@ internal struct CstNode
     public int Count;
 
     /// <summary>For an alias: the node it refers to. For a block scalar: the column of its content lines.</summary>
-    public int Aux;
+    private int _aux;
+
+    public int Aux
+    {
+        // An alias keeps its target here, which only <see cref="DocState.Follow"/> gives to a read.
+        readonly get => Kind == NodeKind.Alias ? throw new InvalidOperationException("An alias is followed with DocState.Follow.") : _aux;
+        set => _aux = value;
+    }
+
+    /// <summary>
+    /// The node an alias names, without any charge: for code that looks at how the tree hangs together and hands out
+    /// no text of the target through it. Everything else uses <see cref="DocState.Follow"/>.
+    /// </summary>
+    public readonly int UnchargedTarget => _aux;
 
     /// <summary>The row of the property table holding the anchor and tag spans, or -1.</summary>
     public int Props;

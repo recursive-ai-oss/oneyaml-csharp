@@ -240,8 +240,8 @@ internal static class DocumentBuilder
                 YamlNode node;
                 if (n.Kind == NodeKind.Alias)
                 {
-                    node = map[n.Aux - root]!;
-                    if (n.Aux < i && i < n.Aux + s.Node(n.Aux).Size)
+                    node = map[n.UnchargedTarget - root]!;
+                    if (n.UnchargedTarget < i && i < n.UnchargedTarget + s.Node(n.UnchargedTarget).Size)
                     {
                         // An alias to a node that is still being built.
                         keys.Abandon();
@@ -521,7 +521,7 @@ internal static class ModelMatcher
                 ref readonly CstNode n = ref s.Node(i);
                 if (n.Kind == NodeKind.Alias)
                 {
-                    ReadOnlySpan<byte> name = s.AnchorName(n.Aux);
+                    ReadOnlySpan<byte> name = s.AnchorName(n.UnchargedTarget);
                     if (node.Anchor.Value is not { } given || !name.SequenceEqual(Encoding.UTF8.GetBytes(given)))
                     {
                         return false;

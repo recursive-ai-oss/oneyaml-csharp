@@ -50,6 +50,21 @@ internal sealed class ValueTree
 {
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     private int _maxIntegerDigits = int.MaxValue;
+
+    // The documents whose nodes were copied into this tree.
+    private List<YamlDocument>? _copiedFrom;
+
+    /// <summary>Whether the tree holds nodes copied from a document.</summary>
+    public bool HoldsCopyFrom(YamlDocument document) => _copiedFrom?.Contains(document) ?? false;
+
+    /// <summary>Notes that nodes of a document were copied into the tree.</summary>
+    public void CopiedFrom(YamlDocument document)
+    {
+        if (!HoldsCopyFrom(document))
+        {
+            (_copiedFrom ??= []).Add(document);
+        }
+    }
     private VNode[] _nodes = new VNode[4];
 
     public int Count { get; private set; }
@@ -162,6 +177,14 @@ internal sealed class ValueTree
         for (int i = 0; i < other.Count; i++)
         {
             Add(in other._nodes[i]);
+        }
+
+        if (other._copiedFrom is not null)
+        {
+            foreach (YamlDocument document in other._copiedFrom)
+            {
+                CopiedFrom(document);
+            }
         }
     }
 
@@ -552,10 +575,10 @@ internal sealed class ValueTree
     /// <summary>Appends the value of a node of a document, aliases expanded.</summary>
     /// <param name="state">The document.</param>
     /// <param name="node">The node.</param>
-    /// <param name="budget">What aliases may expand to.</param>
+    /// <param name="budget">What every node copied counts against.</param>
     /// <param name="policy">Decides which aliases may stay aliases; <see langword="null"/> writes all of them out.</param>
-    /// <param name="chargeCopies">Whether every node copied counts against the budget. A move copies nothing new, so it passes false and pays only for the aliases it writes out.</param>
-    public void AppendFrom(DocState state, int node, ref AliasBudget budget, AliasPolicy? policy = null, bool chargeCopies = true)
+    /// <param name="follow">What following an alias counts against, besides the nodes copied.</param>
+    public void AppendFrom(DocState state, int node, ref AliasBudget budget, ref AliasBudget follow, AliasPolicy? policy = null)
     {
         int first = Count;
         var ranges = new List<(int Cur, int End)> { (node, node + state.Node(node).Size) };
@@ -572,21 +595,20 @@ internal sealed class ValueTree
             ref readonly CstNode n = ref state.Node(cur);
             if (n.Kind == NodeKind.Alias)
             {
-                int target = n.Aux;
-                if (policy is not null && (n.Flags & NodeFlags.IsKey) == 0 && policy.Keeps(target))
+                if (policy is not null && (n.Flags & NodeFlags.IsKey) == 0 && policy.Keeps(n.UnchargedTarget))
                 {
-                    if (chargeCopies || ranges.Count > 1)
-                    {
-                        budget.ChargeCopied(state, cur, n.End - n.Start, ranges.Count > 1);
-                    }
+                    budget.ChargeCopied(state, cur, ranges.Count > 1);
 
                     ranges[top] = (cur + 1, end);
-                    Add(new VNode { Kind = VKind.Alias, Size = 1, Text = state.AnchorName(target).ToArray() });
+                    Add(new VNode { Kind = VKind.Alias, Size = 1, Text = state.AnchorName(n.UnchargedTarget).ToArray() });
                     continue;
                 }
 
                 // The nodes behind the alias are charged one by one as they are copied.
-                budget.ChargeCopied(state, cur, 1, viaAlias: true);
+                budget.ChargeCopied(state, cur, viaAlias: true);
+                // An alias inside one being written out was paid for with it.
+                var inside = AliasBudget.Copying(default!);
+                int target = ranges.Count > 1 ? state.Follow(cur, ref inside) : state.Follow(cur, ref follow);
                 ranges[top] = (cur + 1, end);
                 ranges.Add((target, target + state.Node(target).Size));
                 continue;
@@ -595,21 +617,13 @@ internal sealed class ValueTree
             if (n.Kind == NodeKind.Scalar)
             {
                 ranges[top] = (cur + 1, end);
-                VNode scalar = ScalarFrom(state, cur);
-                if (chargeCopies || ranges.Count > 1)
-                {
-                    budget.ChargeCopied(state, cur, scalar.Text?.Length ?? 0, ranges.Count > 1);
-                }
-
-                Add(scalar);
+                budget.ChargeCopied(state, cur, ranges.Count > 1);
+                Add(ScalarFrom(state, cur));
             }
             else
             {
                 ranges[top] = (cur + 1, end);
-                if (chargeCopies || ranges.Count > 1)
-                {
-                    budget.ChargeCopied(state, cur, 1, ranges.Count > 1);
-                }
+                budget.ChargeCopied(state, cur, ranges.Count > 1);
 
                 Add(new VNode { Kind = n.Kind == NodeKind.Mapping ? VKind.Mapping : VKind.Sequence, Size = 1, Count = n.Count });
             }

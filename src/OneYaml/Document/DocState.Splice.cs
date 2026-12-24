@@ -903,6 +903,7 @@ internal sealed partial class DocState
             // The nodes are read before the cache goes: the counts of moves held back live in it.
             NodeSpan(0, NodeCount).CopyTo(c._nodes);
             c._cache = TakeCache();
+            c.DropReads();
             c._props = ArrayPool<int>.Shared.Rent(Math.Max(((PropCountRows + extraProps) * PropWidth) + PropWidth, 1));
             _props.AsSpan(0, PropCountRows * PropWidth).CopyTo(c._props);
             c._docs = ArrayPool<DocInfo>.Shared.Rent(Math.Max(DocCount, 1));
@@ -1073,6 +1074,9 @@ internal sealed partial class DocState
         CommentCount = fresh.CommentCount;
         AliasCount = fresh.AliasCount;
         PropCountRows = fresh.PropCountRows;
+        _declaredTags = fresh._declaredTags;
+        DeclaredTagBytes = fresh.DeclaredTagBytes;
+        _directiveTables = null;
         _maxIntegerDigits = fresh._maxIntegerDigits;
         _directives = 0;
         _moveState = 0;
@@ -1154,9 +1158,9 @@ internal sealed partial class DocState
         CacheBeforeSplice(sub, n, first, end, d);
         Fault(1);
 
-        // Sizes worked out for the text before the edit no longer fit it.
-        ExpansionCache?.Release();
-        ExpansionCache = null;
+        // What was read and worked out for the text before the edit no longer fits it.
+        DropReads();
+        _directiveTables = null;
         int oldCount = NodeCount;
         int newCount = sub.NodeCount - 1;
         int propBase = PropCountRows;
@@ -1214,9 +1218,9 @@ internal sealed partial class DocState
                     x.Parent += d;
                 }
 
-                if (x.Kind == NodeKind.Alias && x.Aux >= end)
+                if (x.Kind == NodeKind.Alias && x.UnchargedTarget >= end)
                 {
-                    x.Aux += d;
+                    x.Aux = x.UnchargedTarget + d;
                 }
 
                 // The empty root made up for a document without any node is kept at the end of the array,

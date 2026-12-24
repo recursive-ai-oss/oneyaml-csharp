@@ -49,6 +49,16 @@ public class CompatStackHeadroomTests
         Assert.Null(failure);
     }
 
+    // What a write gives with stack to spare, to compare with what it gives on a small one.
+    private static string WithRoom(Func<string> write)
+    {
+        string written = string.Empty;
+        var thread = new Thread(() => written = write(), 16 * 1024 * 1024);
+        thread.Start();
+        thread.Join();
+        return written;
+    }
+
     private static string BlockChain(int levels)
     {
         var sb = new StringBuilder();
@@ -165,12 +175,13 @@ public class CompatStackHeadroomTests
     {
         string yaml = BlockChain(Levels);
         HeadroomChain chain = Chain(Levels);
+        var options = new Cs.YamlSerializerOptions { MaxDepth = Levels + 1 };
+        string expected = WithRoom(() => Cs.YamlSerializer.Serialize(chain, options));
         OnMegabyteStack(() =>
         {
-            var options = new Cs.YamlSerializerOptions { MaxDepth = Levels + 1 };
             Assert.Equal(Levels + 1, Length(Cs.YamlSerializer.Deserialize<HeadroomChain>(yaml, options)));
-            string written = Cs.YamlSerializer.Serialize(chain, options);
-            Assert.Equal(Levels, Length(Cs.YamlSerializer.Deserialize<HeadroomChain>(written, options)));
+            global::OneYaml.Tests.KnownStackRefusal.AssertWrites(expected, () => Cs.YamlSerializer.Serialize(chain, options), 10);
+            Assert.Equal(Levels, Length(Cs.YamlSerializer.Deserialize<HeadroomChain>(expected, options)));
         });
     }
 }

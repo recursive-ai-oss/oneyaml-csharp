@@ -29,7 +29,7 @@ public class LimitsSamples
         catch (YamlException e) when (e.Category == YamlErrorCategory.Limit)
         {
             Console.WriteLine(e.Message);
-            // Expanding the aliases exceeds the budget set by YamlLimits (AliasNodeFactor 2, AliasNodeFloor 100000, AliasByteFactor 2, AliasByteFloor 8388608). (line 5, column 36)
+            // Expanding the aliases exceeds the budget set by YamlLimits (AliasNodeFactor 2, AliasNodeFloor 100000, AliasByteFactor 2, AliasByteFloor 8388608). All documents of a file share this budget; to read more, raise AliasNodeFloor or AliasByteFloor. (line 5, column 36)
         }
         #endregion
     });
@@ -49,6 +49,19 @@ public class LimitsSamples
         {
             Console.WriteLine(e.Category); // Limit
         }
+        #endregion
+    });
+
+    [Fact]
+    public void LimitsAcrossDocuments() => DocSample.Run(nameof(LimitsAcrossDocuments), () =>
+    {
+        #region LimitsAcrossDocuments
+        // Room for a larger file of documents that repeat blocks through aliases.
+        YamlLimits limits = YamlLimits.Untrusted with { AliasNodeFloor = 1_000_000 };
+        var options = new YamlSerializerOptions { Limits = limits };
+
+        string file = string.Concat(Enumerable.Repeat("---\nbase: &b [1, 2]\ncopy: *b\n", 3));
+        Console.WriteLine(YamlSerializer.DeserializeAll<object>(file, options).Count); // 3
         #endregion
     });
 

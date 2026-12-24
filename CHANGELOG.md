@@ -4,6 +4,34 @@ All notable changes are listed here, newest first. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [1.2.2] - 2026-12-24
+
+A security fix. Upgrade if your program reads YAML from a source you do not control. Every earlier version is affected.
+
+### Fixed
+
+- **The written-out length of tags is now bounded.** A document can declare a long tag prefix once with `%TAG` and use it in many short tags, or write one long tag and repeat it through aliases. No limit counted the text those tags stand for, so it grew with the square of the input size, also under `YamlLimits.Untrusted`. A 250 KB file could make a program use about 2 GB of memory. Affected were programs that read the tag of many nodes:
+  - `YamlNode.Tag` and `YamlNode.RawTag`, on a `YamlDocument`;
+  - `Utf8YamlReader.Tag`, in a converter;
+  - `YamlStream` and `Parser` in `OneYaml.Compat.YamlDotNet`.
+- **`OneYaml.Compat.YamlDotNet` could also spend processor time out of proportion to the input** on such tags repeated by aliases, even when the program never reads one. The adapter's `Deserializer` handled the whole tag again for every alias, so a 1.1 MB file could take about 27 seconds. These tags now count against the limit below.
+- **Reading through aliases could also go past the budget** by splitting the reads over several calls or by reading short values, and `YamlStream.Load` and the YamlDotNet `Parser` could spend processor time far out of proportion to the input on repeated keys and on long lines.
+- **A patch could use memory out of proportion to the input** by copying a value of many lines to a deeply nested place, since every line was indented to that depth.
+
+### Changed
+
+- **Text that can outgrow the input counts against the alias byte budget** (`AliasByteFactor` and `AliasByteFloor`), and a document that goes over is refused with a `Limit` error, from every way of reading YAML, the compat packages included:
+  - in a document that declares `%TAG`, every tag that uses a declared handle counts at its written-out length, over the whole stream, whether or not the program asks for it;
+  - an alias counts everything it stands for: values, anchor names and tags, at their written-out length or their length as written, whichever is longer. This also holds where `YamlNode.Deserialize`, a patch `test`, a copy, a move or `YamlDocument.Set` follows an alias;
+  - a patch or edit counts the indentation it writes, and reading repeated values as `JsonElement` or `JsonNode` counts what JSON escaping adds.
+- **Under `YamlLimits.Untrusted`, all documents of a file or stream share one alias budget**, in nodes and in bytes. Before, each document got its own, so a program that keeps every document could be made to hold many budgets at once. A document counts as the most that any one read, patch, edit or copy of it has counted, so doing one of them again adds nothing, and what patches and edits copy inside a file does not raise the budget. Some honest files of many documents are now refused: those in which everything that counts against this budget, added up over the documents, is more than both 100,000 nodes and twice the nodes read so far, or more than both 8 MiB and twice the size of the file. That is mostly what aliases stand for. Merged entries, written-out tags, JSON escapes of repeated values and looking ahead for a type discriminator that is not the first key count too, so a large file with several levels of such types can be refused without any alias. `DeserializeAll` counts the nodes as it reads; a `YamlDocument` counts those of the whole file. For example, `DeserializeAll` refuses a file whose documents each define a 10-key mapping and alias it 5 times from 953 documents (4,765 aliases). Copies of `Untrusted` made with `with` share too; `YamlLimits.Default`, and limits you build with `new YamlLimits`, stay per document. To read such a file, raise `AliasNodeFloor` or `AliasByteFloor`, for example `YamlLimits.Untrusted with { AliasNodeFloor = 1_000_000 }`. See [docs/limits.md](docs/limits.md#files-with-several-documents).
+- A `YamlDocument` counts each alias once until the document is edited, however you read it, and `Root` and `Get` no longer start the count again. An alias counts in full even when you read one key through it, so a file that `Deserialize` refuses can now also be refused when you read it node by node. A patch `move` counts what it moves, as a `copy` does.
+- Some large files that loaded before can now be refused. With `YamlLimits.Untrusted`, that starts at about 120,000 long tags of 69 bytes written out, or about 40,000 aliases to a node with a 200-byte tag (a file of 200 KB). The default bound is at least eight times higher. If you need to read such a file, raise `AliasByteFloor`. See [docs/limits.md](docs/limits.md#text-a-document-stands-for).
+
+### Known issues
+
+- Writing a value nested more than about 450 levels deep can be refused with a `Limit` error on a thread with a 1 MB stack, mostly on .NET 10, before the documented depth of 1,000 is reached. Earlier versions do this too; it will be fixed in the next release.
+
 ## [1.2.1] - 2026-10-18
 
 ### Fixed
@@ -89,7 +117,8 @@ The first release: a YAML 1.2 library for .NET 8 and .NET 10 that reads and writ
 - **What an edit keeps.** Removing an entry also removes the comment lines just above it, replacing a whole mapping or sequence discards the comments inside it, and writes through an alias are refused. There is no API to read or write comments. See [What an edit keeps](https://github.com/recursive-ai-oss/oneyaml-csharp/blob/v1.0.0/docs/editing.md#what-an-edit-keeps-and-what-it-does-not).
 - **The adapters refuse what they cannot do.** Options an adapter cannot follow, such as YamlDotNet's `EnsureRoundtrip` and SharpYaml's layout options, throw `NotSupportedException` instead of being ignored. Each is listed on the adapter's differences page.
 
-[Unreleased]: https://github.com/recursive-ai-oss/oneyaml-csharp/compare/v1.2.1...HEAD
+[Unreleased]: https://github.com/recursive-ai-oss/oneyaml-csharp/compare/v1.2.2...HEAD
+[1.2.2]: https://github.com/recursive-ai-oss/oneyaml-csharp/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/recursive-ai-oss/oneyaml-csharp/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/recursive-ai-oss/oneyaml-csharp/compare/v1.1.1...v1.2.0
 [1.1.1]: https://github.com/recursive-ai-oss/oneyaml-csharp/compare/v1.1.0...v1.1.1

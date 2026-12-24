@@ -61,7 +61,9 @@ public class DocumentFollowUpTests
     {
         // Each node has its own suffix, so no string is shared between them.
         string text = TaggedStream(prefixLength: 50_000, nodes: 600);
-        YamlDocumentOptions options = new() { Limits = YamlLimits.Untrusted };
+
+        // The tags come to 30 MB written out, so the budget they count against is raised.
+        YamlDocumentOptions options = new() { Limits = YamlLimits.Untrusted with { AliasByteFloor = 100_000_000 } };
         for (int warm = 0; warm < 2; warm++)
         {
             using YamlDocument w = YamlDocument.Parse(text, options);

@@ -321,6 +321,17 @@ internal sealed class LineMap
     private readonly string _text;
     private readonly List<int> _lineByte = [0];
     private readonly List<int> _lineChar = [0];
+
+    // A position every few hundred characters, so a long line is not walked from its start for every mark.
+    private const int Spacing = 256;
+    private readonly List<int> _checkByte = [0];
+    private readonly List<int> _checkChar = [0];
+
+    [ThreadStatic]
+    private static long t_stepped;
+
+    // How many characters marks have walked over on this thread; a test reads it.
+    internal static long SteppedOnThisThread => t_stepped;
     private readonly int _byteLength;
     private readonly int _skip;
 
@@ -332,10 +343,17 @@ internal sealed class LineMap
         // either: the same text from a stream has no mark in it, and must give the same positions.
         _skip = text.Length > 0 && text[0] == '\uFEFF' ? 1 : 0;
         _lineChar[0] = _skip;
+        _checkChar[0] = _skip;
         int bytes = 0;
         for (int i = _skip; i < text.Length; i++)
         {
             char ch = text[i];
+            if (i - _checkChar[^1] >= Spacing && !char.IsLowSurrogate(ch))
+            {
+                _checkByte.Add(bytes);
+                _checkChar.Add(i);
+            }
+
             bytes += ByteCount(text, i);
             if (ch == '\n' || (ch == '\r' && !(i + 1 < text.Length && text[i + 1] == '\n')))
             {
@@ -389,8 +407,17 @@ internal sealed class LineMap
 
         int bytes = _lineByte[lo];
         int chars = _lineChar[lo];
+        int near = _checkByte.BinarySearch(offset);
+        near = near >= 0 ? near : ~near - 1;
+        if (near >= 0 && _checkByte[near] > bytes)
+        {
+            bytes = _checkByte[near];
+            chars = _checkChar[near];
+        }
+
         while (bytes < offset && chars < _text.Length)
         {
+            t_stepped++;
             bytes += ByteCount(_text, chars);
             chars++;
         }

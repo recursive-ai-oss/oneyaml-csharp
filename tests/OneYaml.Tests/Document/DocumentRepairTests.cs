@@ -305,7 +305,7 @@ public class DocumentRepairTests
     }
 
     [Fact]
-    public void Many_small_binds_in_one_document_work_out_the_alias_sizes_once()
+    public void Many_small_binds_in_one_document_work_out_the_cost_of_an_anchored_node_once()
     {
         var text = new StringBuilder("base: &b {x: 1}\n");
         for (int i = 0; i < 200; i++)
@@ -314,12 +314,14 @@ public class DocumentRepairTests
         }
 
         using YamlDocument doc = YamlDocument.Parse(text.ToString());
-        int before = OneYaml.Documents.NodeReplay.SizePassesOnThisThread;
+        long before = OneYaml.Documents.AliasReads.NodesSizedOnThisThread;
         for (int i = 0; i < 200; i++)
         {
             Assert.Equal("{a:{x:1}}", Canon(doc.Root["svc" + i].Deserialize<object>()));
         }
 
-        Assert.Equal(1, OneYaml.Documents.NodeReplay.SizePassesOnThisThread - before);
+        // The anchored mapping, its key and its value: looked through and added up once, and nothing else in the
+        // document is.
+        Assert.Equal(6, OneYaml.Documents.AliasReads.NodesSizedOnThisThread - before);
     }
 }

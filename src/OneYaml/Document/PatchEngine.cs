@@ -254,20 +254,32 @@ internal static class PatchEngine
     /// <param name="limits">The limits.</param>
     /// <param name="document">The document index.</param>
     /// <param name="steps">The operations.</param>
+    /// <param name="owner">The document, to tell values copied from it.</param>
+    /// <param name="copied">What the operations copied from the file, added up: nodes and bytes.</param>
     /// <returns>The state after the last operation, or <paramref name="original"/> when nothing changed.</returns>
     /// <exception cref="YamlException">An operation failed; <see cref="YamlException.OperationIndex"/> says which.</exception>
-    public static DocState Apply(DocState original, YamlLimits limits, int document, IReadOnlyList<PatchStep> steps)
+    public static DocState Apply(DocState original, YamlLimits limits, int document, IReadOnlyList<PatchStep> steps, YamlDocument owner, ref (long Nodes, long Bytes) copied)
     {
         PointerOps.CheckDocument(original, document);
         DocState cur = original;
-        var budget = new AliasBudget(original, limits);
+        using var scope = EditBudget.Enter(original, limits);
         int i = 0;
         bool done = false;
         try
         {
             for (; i < steps.Count; i++)
             {
-                DocState next = Run(cur, limits, document, steps[i], ref budget);
+                // What a copy or a move adds, and a value copied from this document, came from the file.
+                PatchStep step = steps[i];
+                bool copies = step.Kind is PatchKind.Copy or PatchKind.Move
+                    || (step.Kind is PatchKind.Add or PatchKind.Replace && step.Value!.HoldsCopyFrom(owner));
+                (int nodes, int length) = (cur.NodeCount, cur.Length);
+                DocState next = Run(cur, limits, document, step, ref EditBudget.Current);
+                if (copies)
+                {
+                    copied = (copied.Nodes + next.NodeCount - nodes, copied.Bytes + next.Length - length);
+                }
+
                 if (!ReferenceEquals(next, cur))
                 {
                     // Only the first state belongs to the document; the ones made on the way are ours.
@@ -312,7 +324,7 @@ internal static class PatchEngine
             case PatchKind.Remove:
                 return PointerOps.Remove(s, limits, document, path);
             case PatchKind.Test:
-                Test(s, limits, document, path, step.Value!, ref budget);
+                Test(s, document, path, step.Value!, ref budget);
                 return s;
             case PatchKind.Copy:
                 return Copy(s, limits, document, Pointer.Parse(step.From!), path, remove: false, ref budget);
@@ -321,15 +333,15 @@ internal static class PatchEngine
         }
     }
 
-    private static void Test(DocState s, YamlLimits limits, int document, in Pointer path, ValueTree expected, ref AliasBudget budget)
+    private static void Test(DocState s, int document, in Pointer path, ValueTree expected, ref AliasBudget budget)
     {
-        int node = PointerOps.Find(s, limits, document, path, out int failedAt, out int failedIn);
+        int node = PointerOps.Find(s, ref budget, document, path, out int failedAt, out int failedIn, out int through);
         if (node < 0)
         {
             throw PointerOps.Unresolved(s, path, failedAt, failedIn);
         }
 
-        if (!DataEquals(s, node, expected, ref budget))
+        if (!DataEquals(s, node, through >= 0, expected, ref budget))
         {
             throw At(s, YamlErrorCategory.PatchTest, $"The value at '{path}' is not the value the test expects.", node);
         }
@@ -339,7 +351,7 @@ internal static class PatchEngine
     private static DocState Copy(DocState s, YamlLimits limits, int document, in Pointer from, in Pointer to, bool remove, ref AliasBudget budget)
     {
         PointerOps.CheckDocument(s, document);
-        int located = PointerOps.Walk(s, limits, document, from, from.Count, out _);
+        int located = PointerOps.Walk(s, ref budget, document, from, from.Count, out bool viaAlias);
         if (remove)
         {
             if (to.Count > from.Count && to.StartsWith(from, from.Count))
@@ -357,8 +369,9 @@ internal static class PatchEngine
         if (s.NodeS(source).Kind == NodeKind.Alias)
         {
             // Reading follows the alias: the value that moves or is copied is what the alias stands for.
-            budget.Charge(s, source, s.NodeH(source).Aux);
-            source = s.NodeH(source).Aux;
+            // An alias inside one already followed was paid for with it.
+            var inside = AliasBudget.Copying(default!);
+            source = viaAlias ? s.Follow(source, ref inside) : s.Follow(source, ref budget);
         }
 
         Pointer dest = to;
@@ -366,7 +379,8 @@ internal static class PatchEngine
         var value = new ValueTree();
         // The copy reads nodes as they are, so nothing may be held back.
         s.SettleNodes();
-        value.AppendFrom(s, source, ref budget, policy, chargeCopies: !remove);
+        var follow = AliasBudget.Copying(limits);
+        value.AppendFrom(s, source, ref budget, ref follow, policy);
         if (!remove)
         {
             return PointerOps.Write(s, limits, document, to, value, PointerOps.Mode.Add);
@@ -377,7 +391,7 @@ internal static class PatchEngine
         bool writeFirst = WritesFirst(s, limits, document, located, from, to);
         DocState middle = writeFirst
             ? PointerOps.Write(s, limits, document, to, value, PointerOps.Mode.Add)
-            : PointerOps.Remove(s, limits, document, from);
+            : PointerOps.Remove(s, WhileMoving(s, limits), document, from);
         try
         {
             DocState last = writeFirst
@@ -402,6 +416,11 @@ internal static class PatchEngine
         }
     }
 
+    // A move may take the value out before it puts it back. The shorter text in between must not have a smaller budget
+    // for its written-out tags than the text the move started from; the finished text is held to the limits as they are.
+    private static YamlLimits WhileMoving(DocState s, YamlLimits limits) =>
+        s.DeclaredTagBytes == 0 ? limits : limits with { AliasByteFloor = Math.Max(limits.AliasByteFloor, limits.AliasByteBudget(s.Length)) };
+
     private static bool WritesFirst(DocState s, YamlLimits limits, int document, int located, in Pointer from, in Pointer to)
     {
         if (to.Count == 0 || from.Count == 0 || s.NodeS(located).Parent < 0 || s.NodeS(s.NodeH(located).Parent).Kind != NodeKind.Mapping)
@@ -424,17 +443,20 @@ internal static class PatchEngine
 
     // ---- Comparing by the data model ----
 
-    private static bool DataEquals(DocState s, int node, ValueTree v, ref AliasBudget budget)
+    private static bool DataEquals(DocState s, int node, bool viaAlias, ValueTree v, ref AliasBudget budget)
     {
-        var work = new Stack<(int Node, int Value)>();
-        work.Push((node, 0));
+        // Via: the node lies inside an alias already followed, which paid for the aliases below it.
+        var work = new Stack<(int Node, int Value, bool Via)>();
+        work.Push((node, 0, viaAlias));
         while (work.Count > 0)
         {
-            (int d, int vi) = work.Pop();
+            (int d, int vi, bool via) = work.Pop();
             if (s.NodeS(d).Kind == NodeKind.Alias)
             {
-                budget.Charge(s, d, s.NodeH(d).Aux);
-                d = s.NodeH(d).Aux;
+                // An alias inside one already followed was paid for with it.
+                var inside = AliasBudget.Copying(default!);
+                d = via ? s.Follow(d, ref inside) : s.Follow(d, ref budget);
+                via = true;
             }
 
             ref readonly VNode vn = ref v[vi];
@@ -459,7 +481,7 @@ internal static class PatchEngine
                         int vc = vi + 1;
                         for (int i = 0; i < vn.Count; i++)
                         {
-                            work.Push((dc, vc));
+                            work.Push((dc, vc, via));
                             dc += s.NodeS(dc).Size;
                             vc += v[vc].Size;
                         }
@@ -484,7 +506,7 @@ internal static class PatchEngine
                             }
 
                             vc += v[vc].Size;
-                            work.Push((match, vc));
+                            work.Push((match, vc, via));
                             vc += v[vc].Size;
                         }
 
@@ -575,6 +597,7 @@ internal static class PatchEngine
         CheckJson(patch, limits.MaxDepth);
         DocState cur = original;
         bool done = false;
+        using var scope = EditBudget.Enter(original, limits);
         try
         {
             var tokens = new List<byte[]>();
@@ -693,7 +716,7 @@ internal static class PatchEngine
         if (patch is JsonObject && target >= 0 && cur.NodeS(target).Kind == NodeKind.Alias)
         {
             // Merging into an alias would change every place that shares the anchored node.
-            int resolved = cur.NodeH(target).Aux;
+            int resolved = cur.NodeH(target).UnchargedTarget;
             if (cur.NodeS(resolved).Kind == NodeKind.Mapping && ((JsonObject)patch).Count == 0)
             {
                 Finish(tokens, popToken);

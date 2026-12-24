@@ -24,7 +24,7 @@
 
   <!-- One version for the three packages. -->
   <PropertyGroup>
-    <VersionPrefix>1.2.1</VersionPrefix>
+    <VersionPrefix>1.2.2</VersionPrefix>
     <PackageProjectUrl>https://recursiveai.org/oneyaml/</PackageProjectUrl>
     <RepositoryUrl>https://github.com/recursive-ai-oss/oneyaml-csharp</RepositoryUrl>
   </PropertyGroup>

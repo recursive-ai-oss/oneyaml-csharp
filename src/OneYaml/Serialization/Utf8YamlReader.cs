@@ -330,6 +330,7 @@ public ref partial struct Utf8YamlReader
     private long _expBytes;
     private long _chargedNodes;
     private long _chargedBytes;
+    private long _priorBytes; // what earlier documents had charged of a shared budget
 
     // The current event.
     internal YamlTokenType Type;
@@ -542,11 +543,21 @@ public ref partial struct Utf8YamlReader
         _replayed = false;
         _depth = 0;
         _liveDepth = 0;
-        _liveNodes = 0;
         _expNodes = 0;
         _expBytes = 0;
-        _chargedNodes = 0;
-        _chargedBytes = 0;
+        if (_limits.SharesAliasBudget)
+        {
+            // One budget for the stream: the counts, and the nodes the budget grows with, carry on.
+            _priorBytes = _chargedBytes;
+        }
+        else
+        {
+            _liveNodes = 0;
+            _chargedNodes = 0;
+            _chargedBytes = 0;
+            _r.AliasBytes = 0;
+        }
+
         bool sawDocument = false;
         while (_r.Read())
         {
@@ -782,7 +793,12 @@ public ref partial struct Utf8YamlReader
                 TagKind = _r.GetTagClass();
                 _liveNodes++;
                 _expNodes = Sat(_expNodes + 1);
-                _expBytes = Sat(_expBytes + (ContentEnd - ContentStart) + 1);
+                // The document drops a block scalar's trailing blank lines from the node unless it keeps them; count alike.
+                int valueEnd = Style is ScalarStyle.Literal or ScalarStyle.Folded && Chomping != Chomping.Keep
+                    ? Documents.DocState.TrimBlankLines(_src, Start, ContentEnd, BlockIndent)
+                    : ContentEnd;
+                long scalarBytes = NodeCost.Of(NodeCost.Value(_src.Slice(ContentStart, valueEnd - ContentStart), Style, Escaped), _r.PropertyCost);
+                _expBytes = Sat(_expBytes + scalarBytes);
                 if (anchored)
                 {
                     int entry = NewEntry();
@@ -791,7 +807,7 @@ public ref partial struct Utf8YamlReader
 
                     // An anchored scalar is always kept: an alias used as a key reads its text from here.
                     Record();
-                    FinishEntry(entry, 1, (ContentEnd - ContentStart) + 1);
+                    FinishEntry(entry, 1, scalarBytes);
                 }
                 else if (record)
                 {
@@ -827,7 +843,7 @@ public ref partial struct Utf8YamlReader
 
                 _liveDepth++;
                 _expNodes = Sat(_expNodes + 1);
-                _expBytes = Sat(_expBytes + 1);
+                _expBytes = Sat(_expBytes + NodeCost.Of(0, _r.PropertyCost));
                 break;
             default:
                 // MappingEnd or SequenceEnd.
@@ -869,11 +885,12 @@ public ref partial struct Utf8YamlReader
 
         _chargedNodes = Sat(_chargedNodes + e.Nodes);
         _chargedBytes = Sat(_chargedBytes + e.Bytes);
-        if (_chargedNodes > _limits.AliasNodeBudget(_liveNodes) || _chargedBytes > _limits.AliasByteBudget(_src.Length))
+        if (_chargedNodes > _limits.AliasNodeBudget(_liveNodes) || _chargedBytes > _limits.AliasByteBudget(_src.Length) - _r.DeclaredTagBytes)
         {
             throw Error(YamlErrorCategory.Limit, _limits.AliasBudgetMessage("Expanding the aliases")).AsAliasBudget();
         }
 
+        _r.AliasBytes = _chargedBytes;
         _expNodes = Sat(_expNodes + e.Nodes);
         _expBytes = Sat(_expBytes + e.Bytes);
         if (!_expand)
@@ -1016,6 +1033,13 @@ public ref partial struct Utf8YamlReader
 
     /// <summary>Skips the value the reader is on, including all of a collection.</summary>
     public void Skip()
+    {
+        _unused++;
+        SkipValue();
+        _unused--;
+    }
+
+    private void SkipValue()
     {
         // Not while events are being delivered from the log: the frame then stands further on than the event.
         if (_look is null && _book is { FrameCount: > 0 } b)

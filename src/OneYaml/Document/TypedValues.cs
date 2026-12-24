@@ -149,7 +149,8 @@ internal static class TypedValues
         {
             var tree = new ValueTree();
             var budget = new AliasBudget(state, limits);
-            tree.AppendFrom(state, state.Doc(0).Root, ref budget);
+            var follow = AliasBudget.Copying(limits);
+            tree.AppendFrom(state, state.Doc(0).Root, ref budget, ref follow);
             return tree;
         }
         finally

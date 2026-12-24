@@ -19,7 +19,7 @@ internal sealed class BindContext
         Source = source;
         S = source.State;
         Limits = limits;
-        Budget = new AliasBudget(S, limits);
+        Budget = AliasBudget.Reading(limits);
     }
 
     public Loaded Source { get; }
@@ -34,6 +34,23 @@ internal sealed class BindContext
     public Dictionary<int, object?> Anchored { get; } = [];
 
     public int Depth { get; set; }
+
+    // Whether the node being read lies inside an alias already followed, which paid for the aliases below it.
+    public bool InAlias { get; set; }
+
+    // Follows an alias, charged to the parsed text: every call that reads it shares the count.
+    public int Follow(int alias)
+    {
+        try
+        {
+            var inside = AliasBudget.Copying(Limits);
+            return InAlias ? S.Follow(alias, ref inside) : S.Follow(alias, ref Budget);
+        }
+        catch (Oy.YamlException ex)
+        {
+            throw ErrorMap.Translate(ex, Source.Lines);
+        }
+    }
 }
 
 // Reads a node of the document tree into a .NET value by YamlDotNet's rules.
@@ -58,7 +75,9 @@ internal sealed class NodeBinder
             throw new MaximumRecursionLevelReachedException(at, at, "Maximum level of recursion reached");
         }
 
+        bool inAlias = c.InAlias;
         object? result = BindCore(c, node, type);
+        c.InAlias = inAlias;
         c.Depth--;
         return result;
     }
@@ -74,31 +93,14 @@ internal sealed class NodeBinder
         DocState s = c.S;
         if (s.Node(node).Kind == NodeKind.Alias)
         {
-            int target = s.Node(node).Aux;
+            int target = c.Follow(node);
+            c.InAlias = true;
             if (c.Anchored.TryGetValue(target, out object? shared) && (shared is null ? !type.IsValueType : type.IsInstanceOfType(shared)))
             {
-                // The instance is shared, as YamlDotNet shares it, but the use still counts for what the target
+                // The instance is shared, as YamlDotNet shares it, but the use still counted for what the target
                 // stands for, so a chain of aliases cannot hide an expansion from the limits.
-                try
-                {
-                    c.Budget.ChargeShared(s, node, target);
-                }
-                catch (Oy.YamlException ex)
-                {
-                    throw ErrorMap.Translate(ex, c.Source.Lines);
-                }
-
                 value = shared;
                 return true;
-            }
-
-            try
-            {
-                c.Budget.Charge(s, node, target);
-            }
-            catch (Oy.YamlException ex)
-            {
-                throw ErrorMap.Translate(ex, c.Source.Lines);
             }
 
             node = target;
@@ -255,6 +257,13 @@ internal sealed class NodeBinder
 
     private static void CheckParsedAgainst(Loaded source, Oy.YamlLimits limits)
     {
+        DocState parsed = source.State;
+        if (parsed.DeclaredTagBytes > limits.AliasByteBudget(parsed.Length))
+        {
+            var over = Oy.YamlException.At(Oy.YamlErrorCategory.Limit, limits.AliasBudgetMessage("Writing out the tags"), parsed.Text, 0).AsAliasBudget();
+            throw ErrorMap.Translate(over, source.Lines);
+        }
+
         Oy.YamlLimits parsedWith = source.Limits;
         if (limits.MaxInputBytes >= parsedWith.MaxInputBytes && limits.MaxScalarBytes >= parsedWith.MaxScalarBytes && limits.MaxDocuments >= parsedWith.MaxDocuments)
         {
@@ -635,7 +644,7 @@ internal sealed class NodeBinder
     private static string KeyText(BindContext c, int keyNode)
     {
         DocState s = c.S;
-        int target = s.Node(keyNode).Kind == NodeKind.Alias ? s.Node(keyNode).Aux : keyNode;
+        int target = s.Node(keyNode).Kind == NodeKind.Alias ? c.Follow(keyNode) : keyNode;
         if (s.Node(target).Kind != NodeKind.Scalar)
         {
             throw Error(c, keyNode, "A mapping key of an object must be a scalar.");

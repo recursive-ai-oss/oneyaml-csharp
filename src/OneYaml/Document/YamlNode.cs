@@ -21,8 +21,8 @@ namespace OneYaml;
 /// its document was disposed throws <see cref="ObjectDisposedException"/>.
 /// </summary>
 /// <remarks>
-/// <para>Reading through aliases is charged to the alias budget of the root the view was reached from, so a
-/// long-lived reader should take <see cref="YamlDocument.Root"/> again for each operation.</para>
+/// <para>Reading through aliases counts against the alias limits of the document: each alias once, however often it
+/// is read. Editing the document starts the count again.</para>
 /// <para>A view reached through an alias is a read-only snapshot: it is valid only until the next edit, and then
 /// throws <see cref="InvalidOperationException"/>; take it again from the root.</para>
 /// <para>Two views are equal when they name the same node of the same document.</para>
@@ -35,13 +35,17 @@ public sealed class YamlNode : IEquatable<YamlNode>
     private readonly bool _viaAlias;
     private readonly object? _value;
 
+    // The first alias followed on the way here, or -1. What is below it was paid for with it.
+    private int _through = -1;
+
     // Where the node is in the document's node array, as of the edit epoch the view last saw. A view that is
     // behind follows the edits made since (see EditEpoch).
     private int _index;
     private EditEpoch? _epoch;
 
-    internal YamlNode(YamlDocument doc, int index, EditEpoch epoch, bool viaAlias)
+    internal YamlNode(YamlDocument doc, int index, EditEpoch epoch, int through, bool viaAlias)
     {
+        _through = through;
         _doc = doc;
         _index = index;
         _epoch = epoch;
@@ -164,6 +168,12 @@ public sealed class YamlNode : IEquatable<YamlNode>
         {
             e = e.Next!;
             index = e.Map(index);
+            if (_through >= 0)
+            {
+                // An edit that removed the alias leaves a view like any other.
+                _through = e.Map(_through);
+            }
+
             if (index < 0)
             {
                 throw new InvalidOperationException("This node is no longer part of the document: it was removed, or a value that contained it was replaced.");
@@ -174,31 +184,37 @@ public sealed class YamlNode : IEquatable<YamlNode>
         _epoch = e;
     }
 
-    // Scalars up to this many bytes read through an alias at the price of reading them directly.
-    private const int FreeAliasReadBytes = 256;
-
-    // The node whose content reads see: aliases followed. Following costs nothing by itself; the reads
-    // that do work in proportion to what the alias stands for charge the document's walk budget.
-    private int Followed(DocState s, out bool via)
+    // Whether the view was reached through an alias. Pays for that alias in the state at hand: an edit starts the count
+    // again, and a view can outlive it.
+    private bool Paid(DocState s)
     {
-        via = _viaAlias;
-        if (s.Node(_index).Kind != NodeKind.Alias)
+        if (_through < 0 || s.Node(_through).Kind != NodeKind.Alias)
         {
-            return _index;
+            return false;
         }
 
-        via = true;
-        return s.Node(_index).Aux;
+        var read = AliasBudget.Reading(_doc!.Limits);
+        s.Follow(_through, ref read);
+        return true;
     }
 
-    // Charges the text of a node read through an alias.
-    private void ChargeText(DocState s, int node, bool via, int length)
+    // The node whose content reads see: aliases followed, and charged to the document. An alias below one that was
+    // paid for costs nothing more.
+    private int Through(DocState s, out bool via, out int through)
     {
-        if (via && length > FreeAliasReadBytes)
+        var read = Paid(s) ? AliasBudget.Copying(_doc!.Limits) : AliasBudget.Reading(_doc!.Limits);
+        through = _through;
+        bool alias = s.Node(_index).Kind == NodeKind.Alias;
+        if (alias && through < 0)
         {
-            _doc!.Walk.ChargeRead(s, node, 1, length);
+            through = _index;
         }
+
+        via = _viaAlias || alias;
+        return s.Follow(_index, ref read);
     }
+
+    private int Through(DocState s, out bool via) => Through(s, out via, out _);
 
     /// <summary>The kind of node. An alias is reported as <see cref="YamlNodeKind.Alias"/>; use <see cref="Target"/> to see what it names.</summary>
     public YamlNodeKind Kind
@@ -228,13 +244,14 @@ public sealed class YamlNode : IEquatable<YamlNode>
     }
 
     /// <summary>For an alias, the node it names; any other node is returned as it is.</summary>
+    /// <exception cref="YamlException">An alias is followed for the first time and what it stands for goes over the alias limits (<see cref="YamlErrorCategory.Limit"/>).</exception>
     public YamlNode Target
     {
         get
         {
             DocState s = State();
-            int t = Followed(s, out bool via);
-            return new YamlNode(_doc!, t, _epoch!, via);
+            int t = Through(s, out bool via, out int through);
+            return new YamlNode(_doc!, t, _epoch!, through, via);
         }
     }
 
@@ -314,7 +331,7 @@ public sealed class YamlNode : IEquatable<YamlNode>
             }
 
             DocState s = State();
-            int t = Followed(s, out _);
+            int t = Through(s, out _);
             return s.Node(t).Kind == NodeKind.Scalar && s.KindOf(t, out bool valid) == ScalarKind.Null && valid;
         }
     }
@@ -325,7 +342,7 @@ public sealed class YamlNode : IEquatable<YamlNode>
         get
         {
             DocState s = State();
-            ref readonly CstNode n = ref s.Node(Followed(s, out _));
+            ref readonly CstNode n = ref s.Node(Through(s, out _));
             return n.Kind switch
             {
                 NodeKind.Mapping => n.Count / 2,
@@ -349,8 +366,7 @@ public sealed class YamlNode : IEquatable<YamlNode>
             return BindAny<T>();
         }
 
-        int t = Followed(s, out bool via);
-        ChargeText(s, t, via, s.Node(t).End - s.Node(t).Start);
+        int t = Through(s, out bool via);
         if (NodeValues.TryGet(s, t, _doc!.BindOptions, out T value, out YamlException? error))
         {
             return value;
@@ -375,7 +391,7 @@ public sealed class YamlNode : IEquatable<YamlNode>
             return false;
         }
 
-        return s.Node(Followed(s, out _)).Kind != NodeKind.Scalar;
+        return s.Node(Through(s, out _)).Kind != NodeKind.Scalar;
     }
 
     // A type that is not a plain scalar (an enum, a class, a collection) is read by the binder, as Set<T> writes it.
@@ -404,7 +420,7 @@ public sealed class YamlNode : IEquatable<YamlNode>
 
         try
         {
-            value = NodeReplay.Bind(State(), _index, _doc!.BindOptions.GetReflectiveTypeInfo<T>(), _doc!.Limits, quiet: true)!;
+            value = NodeReplay.Bind(State(), _index, _doc!.BindOptions.GetReflectiveTypeInfo<T>(), _doc!.Limits, Paid(State()), quiet: true)!;
             return true;
         }
         catch (YamlException e) when (e.Category == YamlErrorCategory.Binding)
@@ -418,6 +434,7 @@ public sealed class YamlNode : IEquatable<YamlNode>
     /// <typeparam name="T">A string, boolean, integer, floating-point, big integer, character, date or time, or GUID type, or <see cref="object"/>.</typeparam>
     /// <param name="value">The value, or the default.</param>
     /// <returns><see langword="true"/> if the node is a scalar of that type.</returns>
+    /// <exception cref="YamlException">An alias is followed for the first time and what it stands for goes over the alias limits (<see cref="YamlErrorCategory.Limit"/>).</exception>
     public bool TryGetValue<T>(out T value)
     {
         DocState s = State();
@@ -426,8 +443,7 @@ public sealed class YamlNode : IEquatable<YamlNode>
             return TryBindAny(out value);
         }
 
-        int t = Followed(s, out bool via);
-        ChargeText(s, t, via, s.Node(t).End - s.Node(t).Start);
+        int t = Through(s, out bool via);
         return NodeValues.TryGet(s, t, _doc!.BindOptions, out value, out _, wantError: false);
     }
 
@@ -444,7 +460,7 @@ public sealed class YamlNode : IEquatable<YamlNode>
         DocState s = State();
         try
         {
-            return NodeReplay.Bind(s, _index, (options is null ? _doc!.BindOptions : _doc!.StricterOptions(options)).GetReflectiveTypeInfo<T>(), _doc!.Limits);
+            return NodeReplay.Bind(s, _index, (options is null ? _doc!.BindOptions : _doc!.StricterOptions(options)).GetReflectiveTypeInfo<T>(), _doc!.Limits, Paid(s));
         }
         catch (YamlException e) when (YamlException.Tag(e, _doc!.SourceName))
         {
@@ -464,7 +480,7 @@ public sealed class YamlNode : IEquatable<YamlNode>
         DocState s = State();
         try
         {
-            return NodeReplay.Bind(s, _index, typeInfo, _doc!.Limits);
+            return NodeReplay.Bind(s, _index, typeInfo, _doc!.Limits, Paid(s));
         }
         catch (YamlException e) when (YamlException.Tag(e, _doc!.SourceName))
         {
@@ -478,49 +494,52 @@ public sealed class YamlNode : IEquatable<YamlNode>
     /// <param name="key">The key's text.</param>
     /// <returns><see langword="true"/> if there is such a key.</returns>
     /// <exception cref="YamlException">Two keys have this text (<see cref="YamlErrorCategory.RefusedAmbiguous"/>).</exception>
-    public bool ContainsKey(string key) => TryGetValue(key, out _);
+    /// <exception cref="YamlException">An alias is followed for the first time and what it stands for goes over the alias limits (<see cref="YamlErrorCategory.Limit"/>).</exception>
+    public bool ContainsKey(string key) => FindValue(key, out _, out _) >= 0;
 
     /// <summary>Gets the value of a mapping key.</summary>
     /// <param name="key">The key's text.</param>
     /// <param name="value">The value's node.</param>
     /// <returns><see langword="true"/> if the key is there.</returns>
     /// <exception cref="YamlException">Two keys have this text (<see cref="YamlErrorCategory.RefusedAmbiguous"/>).</exception>
+    /// <exception cref="YamlException">An alias is followed for the first time and what it stands for goes over the alias limits (<see cref="YamlErrorCategory.Limit"/>).</exception>
     public bool TryGetValue(string key, [NotNullWhen(true)] out YamlNode? value)
+    {
+        int child = FindValue(key, out bool via, out int through);
+        value = child < 0 ? null! : new YamlNode(_doc!, child, _epoch!, through, via);
+        return child >= 0;
+    }
+
+    // The node of the key's value, or -1. No view is made.
+    private int FindValue(string key, out bool via, out int through)
     {
         ArgumentNullException.ThrowIfNull(key);
         DocState s = State();
-        int t = Followed(s, out bool via);
-        value = null!;
+        int t = Through(s, out via, out through);
         if (s.Node(t).Kind != NodeKind.Mapping)
         {
-            return false;
+            return -1;
         }
 
-        int child = PointerOps.FindChild(s, t, StrictUtf8Bytes(key), out _);
-        if (child < 0)
-        {
-            return false;
-        }
-
-        value = new YamlNode(_doc!, child, _epoch!, via);
-        return true;
+        return PointerOps.FindChild(s, t, StrictUtf8Bytes(key), out _);
     }
 
     /// <summary>Gets an item of a sequence.</summary>
     /// <param name="index">The item's position.</param>
     /// <param name="value">The item's node.</param>
     /// <returns><see langword="true"/> if the node is a sequence with an item at that position.</returns>
+    /// <exception cref="YamlException">An alias is followed for the first time and what it stands for goes over the alias limits (<see cref="YamlErrorCategory.Limit"/>).</exception>
     public bool TryGetValue(int index, [NotNullWhen(true)] out YamlNode? value)
     {
         DocState s = State();
-        int t = Followed(s, out bool via);
+        int t = Through(s, out bool via, out int through);
         value = null;
         if (s.Node(t).Kind != NodeKind.Sequence || (uint)index >= (uint)s.Node(t).Count)
         {
             return false;
         }
 
-        value = new YamlNode(_doc!, s.ChildAt(t, index), _epoch!, via);
+        value = new YamlNode(_doc!, s.ChildAt(t, index), _epoch!, through, via);
         return true;
     }
 
@@ -540,6 +559,7 @@ public sealed class YamlNode : IEquatable<YamlNode>
     /// <param name="key">The key's text.</param>
     /// <exception cref="KeyNotFoundException">Getting: the node is a mapping with no such key. Use <see cref="TryGetValue(string, out YamlNode)"/> to look without throwing.</exception>
     /// <exception cref="YamlException">Setting: the write goes through an alias (<see cref="YamlErrorCategory.RefusedAlias"/>). The document is unchanged.</exception>
+    /// <exception cref="YamlException">An alias is followed for the first time and what it stands for goes over the alias limits (<see cref="YamlErrorCategory.Limit"/>).</exception>
     /// <exception cref="InvalidOperationException">The node is not a mapping, was removed, or is detached.</exception>
     /// <exception cref="ObjectDisposedException">The document was disposed.</exception>
     /// <example>
@@ -566,7 +586,7 @@ public sealed class YamlNode : IEquatable<YamlNode>
             }
 
             DocState s = State();
-            ref readonly CstNode n = ref s.Node(Followed(s, out _));
+            ref readonly CstNode n = ref s.Node(Through(s, out _));
             YamlPosition at = s.PositionOf(s.Node(_index).Start);
             if (n.Kind != NodeKind.Mapping)
             {
@@ -582,16 +602,22 @@ public sealed class YamlNode : IEquatable<YamlNode>
             ArgumentNullException.ThrowIfNull(key);
             ValueTree v = ValueOf(value);
             DocState s = State();
-            using YamlDocument.EditScope scope = _doc!.BeginInPlaceEdit(s);
+            using YamlDocument.EditScope scope = _doc!.BeginInPlaceEdit(s, v);
             if (IsEmptyRoot(s))
             {
                 // The root of a stream with no content becomes the mapping on its first write.
-                _doc!.Swap(Editor.Replace(s, _doc.Limits, _index, ValueTree.Wrap(StrictUtf8Bytes(key), v)));
+                using EditBudget.Scope count = _doc!.CountAt(s, _index);
+                DocState next = Editor.Replace(s, _doc.Limits, _index, ValueTree.Wrap(StrictUtf8Bytes(key), v));
+                count.Done();
+                _doc!.Swap(next);
                 return;
             }
 
             int container = WriteContainer(s, NodeKind.Mapping);
-            _doc!.Swap(PointerOps.WriteIn(s, _doc.Limits, container, StrictUtf8Bytes(key), v, PointerOps.Mode.Set));
+            using EditBudget.Scope written = _doc!.CountAt(s, container);
+            DocState result = PointerOps.WriteIn(s, _doc.Limits, container, StrictUtf8Bytes(key), v, PointerOps.Mode.Set);
+            written.Done();
+            _doc!.Swap(result);
         }
     }
 
@@ -599,6 +625,7 @@ public sealed class YamlNode : IEquatable<YamlNode>
     /// <param name="index">The item's position.</param>
     /// <exception cref="ArgumentOutOfRangeException">The index is outside the sequence (for setting, more than the count).</exception>
     /// <exception cref="YamlException">Setting: the write goes through an alias (<see cref="YamlErrorCategory.RefusedAlias"/>). The document is unchanged.</exception>
+    /// <exception cref="YamlException">An alias is followed for the first time and what it stands for goes over the alias limits (<see cref="YamlErrorCategory.Limit"/>).</exception>
     /// <exception cref="InvalidOperationException">The node is not a sequence, was removed, or is detached.</exception>
     /// <example>
     /// <code language="csharp">
@@ -616,7 +643,7 @@ public sealed class YamlNode : IEquatable<YamlNode>
         get
         {
             DocState s = State();
-            int t = Followed(s, out bool via);
+            int t = Through(s, out bool via, out int through);
             ref readonly CstNode n = ref s.Node(t);
             if (n.Kind != NodeKind.Sequence)
             {
@@ -630,17 +657,20 @@ public sealed class YamlNode : IEquatable<YamlNode>
                 throw new ArgumentOutOfRangeException(nameof(index), index, $"Cannot read item {index}: the sequence at line {at.Line}, column {at.Column} has {n.Count} {(n.Count == 1 ? "item" : "items")}.");
             }
 
-            return new YamlNode(_doc!, s.ChildAt(t, index), _epoch!, via);
+            return new YamlNode(_doc!, s.ChildAt(t, index), _epoch!, through, via);
         }
 
         set
         {
             ValueTree v = ValueOf(value);
             DocState s = State();
-            using YamlDocument.EditScope scope = _doc!.BeginInPlaceEdit(s);
+            using YamlDocument.EditScope scope = _doc!.BeginInPlaceEdit(s, v);
             if (index == 0 && IsEmptyRoot(s))
             {
-                _doc!.Swap(Editor.Replace(s, _doc.Limits, _index, ValueTree.Wrap(null, v)));
+                using EditBudget.Scope count = _doc!.CountAt(s, _index);
+                DocState next = Editor.Replace(s, _doc.Limits, _index, ValueTree.Wrap(null, v));
+                count.Done();
+                _doc!.Swap(next);
                 return;
             }
 
@@ -651,7 +681,10 @@ public sealed class YamlNode : IEquatable<YamlNode>
                 throw new ArgumentOutOfRangeException(nameof(index), index, $"Cannot write item {index}: the sequence at line {at.Line}, column {at.Column} has {s.Node(container).Count} {(s.Node(container).Count == 1 ? "item" : "items")}, so only an index up to the count is allowed.");
             }
 
-            _doc!.Swap(PointerOps.WriteIn(s, _doc.Limits, container, Encoding.ASCII.GetBytes(index.ToString(System.Globalization.CultureInfo.InvariantCulture)), v, PointerOps.Mode.Set));
+            using EditBudget.Scope written = _doc!.CountAt(s, container);
+            DocState result = PointerOps.WriteIn(s, _doc.Limits, container, Encoding.ASCII.GetBytes(index.ToString(System.Globalization.CultureInfo.InvariantCulture)), v, PointerOps.Mode.Set);
+            written.Done();
+            _doc!.Swap(result);
         }
     }
 
@@ -712,13 +745,16 @@ public sealed class YamlNode : IEquatable<YamlNode>
     private void Replace(ValueTree v)
     {
         DocState s = State();
-        using YamlDocument.EditScope scope = _doc!.BeginInPlaceEdit(s);
+        using YamlDocument.EditScope scope = _doc!.BeginInPlaceEdit(s, v);
         if (_viaAlias)
         {
             throw YamlException.At(YamlErrorCategory.RefusedAlias, "The edit would write through an alias and change every place that shares the anchored node.", s.Text, s.Node(_index).Start);
         }
 
-        _doc!.Swap(Editor.Replace(s, _doc.Limits, _index, v));
+        using EditBudget.Scope count = _doc!.CountAt(s, _index);
+        DocState next = Editor.Replace(s, _doc.Limits, _index, v);
+        count.Done();
+        _doc!.Swap(next);
     }
 
     /// <summary>Removes this node from its mapping or sequence. Removing the view of a mapping key removes the entry.</summary>
@@ -761,8 +797,20 @@ public sealed class YamlNode : IEquatable<YamlNode>
         }
 
         DocState s = State();
-        var budget = new AliasBudget(s, _doc.Limits);
-        tree.AppendFrom(s, _index, ref budget);
+        // What is copied counts against this call; the aliases followed count against the document they are read from.
+        SharedUse? use = s.SharedBy(_doc.Limits);
+        int document = use is null ? -1 : s.DocumentOf(_index);
+        var budget = new AliasBudget(s, _doc.Limits, document);
+        (long Nodes, long Bytes) granted = budget.Left;
+        var read = Paid(s) ? AliasBudget.Copying(_doc.Limits) : AliasBudget.Reading(_doc.Limits);
+        tree.AppendFrom(s, _index, ref budget, ref read);
+        tree.CopiedFrom(_doc);
+
+        // Other copies and reads may have drawn on the budget while this one was made.
+        if (use is not null && !use.TryRaise(s, _doc.Limits, document, granted.Nodes - budget.Left.Nodes, granted.Bytes - budget.Left.Bytes))
+        {
+            throw YamlException.Located(YamlErrorCategory.Limit, _doc.Limits.AliasBudgetMessage("Copying the node"), s.Text, s.Node(_index).Start).AsAliasBudget();
+        }
     }
 
     internal void AppendTo(ValueTree tree) => AppendTo(tree, _doc?.Limits ?? YamlLimits.Default);
@@ -775,6 +823,7 @@ public sealed class YamlNode : IEquatable<YamlNode>
 
     /// <summary>The source text of the node, from its first property to its end. A detached node shows its value.</summary>
     /// <returns>The text.</returns>
+    /// <exception cref="YamlException">The node is reached through an alias, and the source text the alias stands for goes over the alias byte budget (<see cref="YamlErrorCategory.Limit"/>).</exception>
     public override string ToString()
     {
         if (_doc is null)
@@ -794,7 +843,11 @@ public sealed class YamlNode : IEquatable<YamlNode>
 
         DocState s = State();
         int start = s.PropStart(_index);
-        ChargeText(s, _index, _viaAlias, s.Node(_index).End - start);
+        if (Paid(s))
+        {
+            s.Reads.PaySource(s, _through, _doc!.Limits);
+        }
+
         return Encoding.UTF8.GetString(s.Text.Slice(start, s.Node(_index).End - start));
     }
 
@@ -884,7 +937,8 @@ public sealed class YamlNode : IEquatable<YamlNode>
     public struct ItemEnumerator : IEnumerator<YamlNode>
     {
         private readonly YamlNode _node;
-        private readonly bool _via;
+        private bool _via;
+        private int _through;
         private readonly int _step;
         private EditEpoch? _seen;
         private int _next;
@@ -908,15 +962,10 @@ public sealed class YamlNode : IEquatable<YamlNode>
             }
 
             DocState s = node.State();
-            int t = node.Followed(s, out _via);
+            int t = node.Through(s, out _via, out _through);
             ref readonly CstNode n = ref s.Node(t);
             _step = n.Kind == NodeKind.Mapping ? 2 : 1;
             _remaining = n.Kind is NodeKind.Mapping or NodeKind.Sequence ? n.Count : 0;
-            if (_via && _remaining > 0)
-            {
-                node._doc!.Walk.ChargeRead(s, t, _remaining, 0);
-            }
-
             _seen = node._epoch;
             _next = t + 1;
             if (_step == 2 && _remaining > 0)
@@ -949,7 +998,7 @@ public sealed class YamlNode : IEquatable<YamlNode>
                 return false;
             }
 
-            Current = new YamlNode(_node._doc!, _next, _node._epoch!, _via);
+            Current = new YamlNode(_node._doc!, _next, _node._epoch!, _through, _via);
             _remaining -= _step;
             _position += _step;
             if (_remaining > 0)
@@ -964,7 +1013,7 @@ public sealed class YamlNode : IEquatable<YamlNode>
         // The container changed since the last step: find the next child again by how many were returned.
         private void Relocate(DocState s)
         {
-            int t = _node.Followed(s, out _);
+            int t = _node.Through(s, out _);
             ref readonly CstNode n = ref s.Node(t);
             _seen = _node._epoch;
             if (n.Kind is not (NodeKind.Mapping or NodeKind.Sequence) || _position >= n.Count)
@@ -1015,7 +1064,8 @@ public sealed class YamlNode : IEquatable<YamlNode>
     public struct EntryEnumerator : IEnumerator<KeyValuePair<YamlNode, YamlNode>>
     {
         private readonly YamlNode _node;
-        private readonly bool _via;
+        private bool _via;
+        private int _through;
         private EditEpoch? _seen;
         private int _next;
         private int _position;
@@ -1037,14 +1087,9 @@ public sealed class YamlNode : IEquatable<YamlNode>
             }
 
             DocState s = node.State();
-            int t = node.Followed(s, out _via);
+            int t = node.Through(s, out _via, out _through);
             ref readonly CstNode n = ref s.Node(t);
             _remaining = n.Kind == NodeKind.Mapping ? n.Count : 0;
-            if (_via && _remaining > 0)
-            {
-                node._doc!.Walk.ChargeRead(s, t, _remaining, 0);
-            }
-
             _seen = node._epoch;
             _next = t + 1;
         }
@@ -1075,8 +1120,8 @@ public sealed class YamlNode : IEquatable<YamlNode>
 
             int value = _next + s.Node(_next).Size;
             Current = new KeyValuePair<YamlNode, YamlNode>(
-                new YamlNode(_node._doc!, _next, _node._epoch!, _via),
-                new YamlNode(_node._doc!, value, _node._epoch!, _via));
+                new YamlNode(_node._doc!, _next, _node._epoch!, _through, _via),
+                new YamlNode(_node._doc!, value, _node._epoch!, _through, _via));
             _remaining -= 2;
             _position += 2;
             _next = value + s.Node(value).Size;
@@ -1085,7 +1130,7 @@ public sealed class YamlNode : IEquatable<YamlNode>
 
         private void Relocate(DocState s)
         {
-            int t = _node.Followed(s, out _);
+            int t = _node.Through(s, out _);
             ref readonly CstNode n = ref s.Node(t);
             _seen = _node._epoch;
             if (n.Kind != NodeKind.Mapping || _position >= n.Count)

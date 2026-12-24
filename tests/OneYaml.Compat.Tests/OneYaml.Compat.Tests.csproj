@@ -26,8 +26,14 @@
   <!-- The compat samples of the documentation; the shared runner comes from the main test project, and the
        samples are copied next to the tests so the runner can read the output each sample promises. -->
   <ItemGroup>
+    <Compile Include="../OneYaml.Tests/KnownStackRefusal.cs" Link="KnownStackRefusal.cs" />
     <Compile Include="../OneYaml.Tests/DocSamples/DocSample.cs" Link="DocSamples/DocSample.cs" />
     <None Include="DocSamples/**/*.cs" Link="docsync/samples/OneYaml.Compat.Tests/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <!-- The reference parser stays at the version the expectations were recorded with; it reads only the tests' own input. -->
+  <ItemGroup>
+    <NuGetAuditSuppress Include="https://github.com/advisories/GHSA-r5w3-c3gf-w53h" />
   </ItemGroup>
 
 </Project>

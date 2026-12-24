@@ -52,7 +52,15 @@ internal static class ValueWriter
         }
 
         var w = new Utf8YamlWriter(o);
-        return w.WriteString(n.Text, preferred, ctx, mode, parentIndent, contentIndent);
+        ScalarWriteStyle style = Utf8YamlWriter.ChooseStyle(n.Text, preferred, ctx, mode, parentIndent, contentIndent);
+        if (style is ScalarWriteStyle.Literal or ScalarWriteStyle.Folded)
+        {
+            // Every line of a block scalar is indented; folding can only leave fewer lines indented than the text has.
+            EditBudget.Indentation((n.Text.AsSpan().Count((byte)'\n') + 1L) * contentIndent);
+        }
+
+        w.WriteChosen(n.Text, style, parentIndent, contentIndent, default);
+        return style;
     }
 
     /// <summary>
