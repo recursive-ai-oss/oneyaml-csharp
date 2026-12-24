@@ -48,4 +48,8 @@
     <WriteLinesToFile File="$(OutDir)docsync/manifest.txt" Lines="@(_DocLinkTarget->'%(RecursiveDir)%(Filename)%(Extension)')" Overwrite="true" WriteOnlyWhenDifferent="true" />
   </Target>
 
+  <ItemGroup>
+    <NuGetAuditSuppress Include="https://github.com/advisories/GHSA-r5w3-c3gf-w53h" />
+  </ItemGroup>
+
 </Project>

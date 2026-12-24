@@ -30,4 +30,8 @@
     <None Include="DocSamples/**/*.cs" Link="docsync/samples/OneYaml.Compat.Tests/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
+  <ItemGroup>
+    <NuGetAuditSuppress Include="https://github.com/advisories/GHSA-r5w3-c3gf-w53h" />
+  </ItemGroup>
+
 </Project>
