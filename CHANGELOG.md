@@ -4,9 +4,17 @@ All notable changes are listed here, newest first. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [1.2.3] - 2026-12-24
+
+A security fix. Upgrade if your program edits or patches YAML documents and the document or the patch comes from a source you do not control. Every earlier version is affected.
+
 ### Fixed
 
-- **Editing a document with tags no longer uses more memory with every edit.** Some edits, such as adding or removing the first item of a list, read the whole list or mapping again, and the document kept a record for every tag it had read each time. A 700 KB file with 100,000 tagged items grew by about 13 MB for each item added and removed, until the process ran out of memory, and no limit counted it. Every published version so far, 1.0.0 to 1.2.2, does this. You are affected if your program edits a `YamlDocument` with tags (through `Set`, `Add`, `Remove` or a patch) and the input or the patch comes from a source you do not control, or if it makes many edits to one document.
+- **Editing a document with tags no longer uses more memory with every edit.** Some edits, such as adding or removing the first item of a list, read the whole list or mapping again, and the document kept a record for every tag it had read each time. A 700 KB file with 100,000 tagged items grew by about 13 MB for each item added and removed, until the process ran out of memory, and no limit counted it. Versions 1.0.0 to 1.2.2 do this. You are affected if your program edits a `YamlDocument` with tags (through `Set`, `Add`, `Remove` or a patch) and the input or the patch comes from a source you do not control, or if it makes many edits to one document.
+
+### Known issues
+
+- The issue with deeply nested values listed under 1.2.2 is not fixed yet; this release has only the fix above. Writing a value nested more than about 450 levels deep can be refused with a `Limit` error on a thread with a 1 MB stack, mostly on .NET 10, before the documented depth of 1,000 is reached. Reading a value nested almost 1,000 levels deep can be refused the same way.
 
 ## [1.2.2] - 2026-12-24
 
@@ -121,7 +129,8 @@ The first release: a YAML 1.2 library for .NET 8 and .NET 10 that reads and writ
 - **What an edit keeps.** Removing an entry also removes the comment lines just above it, replacing a whole mapping or sequence discards the comments inside it, and writes through an alias are refused. There is no API to read or write comments. See [What an edit keeps](https://github.com/recursive-ai-oss/oneyaml-csharp/blob/v1.0.0/docs/editing.md#what-an-edit-keeps-and-what-it-does-not).
 - **The adapters refuse what they cannot do.** Options an adapter cannot follow, such as YamlDotNet's `EnsureRoundtrip` and SharpYaml's layout options, throw `NotSupportedException` instead of being ignored. Each is listed on the adapter's differences page.
 
-[Unreleased]: https://github.com/recursive-ai-oss/oneyaml-csharp/compare/v1.2.2...HEAD
+[Unreleased]: https://github.com/recursive-ai-oss/oneyaml-csharp/compare/v1.2.3...HEAD
+[1.2.3]: https://github.com/recursive-ai-oss/oneyaml-csharp/compare/v1.2.2...v1.2.3
 [1.2.2]: https://github.com/recursive-ai-oss/oneyaml-csharp/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/recursive-ai-oss/oneyaml-csharp/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/recursive-ai-oss/oneyaml-csharp/compare/v1.1.1...v1.2.0

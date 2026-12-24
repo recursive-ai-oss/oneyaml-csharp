@@ -98,7 +98,7 @@ catch (YamlException e)
 }
 ```
 
-The depth is checked before any binder or converter frame runs, so the depth of the call stack is bounded too. A stack overflow ends a .NET process and cannot be caught, which is why the default depth is 1,000 and not higher. A known issue of this version: writing a value nested more than about 450 levels deep can be refused with a `Limit` error on a thread with a 1 MB stack, mostly on .NET 10, before the depth of 1,000 is reached.
+The depth is checked before any binder or converter frame runs, so the depth of the call stack is bounded too. A stack overflow ends a .NET process and cannot be caught, which is why the default depth is 1,000 and not higher. A known issue of this version: writing a value nested more than about 450 levels deep can be refused with a `Limit` error on a thread with a 1 MB stack, mostly on .NET 10, before the depth of 1,000 is reached. Reading a value nested almost 1,000 levels deep can be refused the same way.
 
 ## Changing one bound
 
