@@ -886,7 +886,8 @@ internal sealed partial class DocState : IDisposable
         return row;
     }
 
-    private int PropCountRows { get; set; }
+    // One row for each node with an anchor or a tag, and the rows that edits in place have left behind.
+    internal int PropCountRows { get; private set; }
 
     // The reader reports an omitted node where the next token starts, which is often a later line.
     // For the edit engine the useful place is right after the indicator that introduces it.

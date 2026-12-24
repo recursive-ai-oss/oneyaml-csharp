@@ -4,6 +4,10 @@ All notable changes are listed here, newest first. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Fixed
+
+- **Editing a document with tags no longer uses more memory with every edit.** Some edits, such as adding or removing the first item of a list, read the whole list or mapping again, and the document kept a record for every tag it had read each time. A 700 KB file with 100,000 tagged items grew by about 13 MB for each item added and removed, until the process ran out of memory, and no limit counted it. Every published version so far, 1.0.0 to 1.2.2, does this. You are affected if your program edits a `YamlDocument` with tags (through `Set`, `Add`, `Remove` or a patch) and the input or the patch comes from a source you do not control, or if it makes many edits to one document.
+
 ## [1.2.2] - 2026-12-24
 
 A security fix. Upgrade if your program reads YAML from a source you do not control. Every earlier version is affected.

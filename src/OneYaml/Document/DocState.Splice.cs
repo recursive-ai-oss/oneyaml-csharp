@@ -1298,6 +1298,13 @@ internal sealed partial class DocState
 
         NodeCount = oldCount + d;
 
+        // The rows of the replaced nodes stay behind. A node has at most one row, so past two rows a node more than half
+        // are dead: dropping them then keeps the table in proportion to the document, for a constant cost per row added.
+        if (PropCountRows > 2 * NodeCount)
+        {
+            DropDeadPropRows();
+        }
+
         // Documents after the region move with their nodes.
         for (int k = 0; k < DocCount; k++)
         {
@@ -1416,6 +1423,53 @@ internal sealed partial class DocState
 
         // The keys of the region are read from the new text, so the index takes them last.
         return CacheAfterSplice(n, first, newCount);
+    }
+
+    // Moves the rows that nodes still use to the front, in the order they had, and renumbers the nodes. Only the nodes
+    // hold row numbers. Offsets held back for far nodes are untouched: a node's row number is never held back.
+    private void DropDeadPropRows()
+    {
+        int[] moved = ArrayPool<int>.Shared.Rent(PropCountRows);
+        try
+        {
+            Span<int> to = moved.AsSpan(0, PropCountRows);
+            to.Clear();
+            Span<CstNode> nodes = _nodes.AsSpan(0, NodeCount);
+            foreach (ref readonly CstNode x in nodes)
+            {
+                if (x.Props >= 0)
+                {
+                    to[x.Props] = 1;
+                }
+            }
+
+            int live = 0;
+            for (int r = 0; r < to.Length; r++)
+            {
+                if (to[r] != 0)
+                {
+                    // Never onto a row still to be read: a row only moves towards the front.
+                    _props.AsSpan(r * PropWidth, PropWidth).CopyTo(_props.AsSpan(live * PropWidth));
+                    to[r] = live++;
+                }
+            }
+
+            foreach (ref CstNode x in nodes)
+            {
+                if (x.Props >= 0)
+                {
+                    x.Props = to[x.Props];
+                }
+            }
+
+            // The lengths of tags written through a declared handle are kept by row number, but a document with
+            // directives is always parsed whole and never comes here.
+            PropCountRows = live;
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(moved);
+        }
     }
 
     // Like SkipTrivia, and past a byte order mark at the start of a line as well: the reader does not count one
