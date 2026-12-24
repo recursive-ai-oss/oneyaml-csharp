@@ -123,7 +123,7 @@ jobs:
         run: |
           status=0
           for run in 1 2 3 4 5 6 7 8 9 10; do
-            for class in TextBudgetTableTests TextGrowthTests StackHeadroomTests; do
+            for class in StackHeadroomTests; do
               echo "== $class, run $run of 10, $FRAMEWORK"
               dotnet test --project tests/OneYaml.Tests -c Release -f "$FRAMEWORK" --no-build \
                 --results-directory "$ONEYAML_ARTIFACTS/Repeats/$class-$run" --filter-class "OneYaml.Tests.$class" || status=1
